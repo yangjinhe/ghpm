@@ -20,6 +20,7 @@ func newAddCmd() *cobra.Command {
 		arch       string
 		asset      string
 		channel    string
+		tagPrefix  string
 		prerelease bool
 		installNow bool
 	)
@@ -32,7 +33,8 @@ requested --os/--arch), and writes a match section to the config file.
 Examples:
   ghpm add jesseduffield/lazygit
   ghpm add https://github.com/sharkdp/fd --install
-  ghpm add BurntSushi/ripgrep --arch arm64 --os linux`,
+  ghpm add BurntSushi/ripgrep --arch arm64 --os linux
+  ghpm add bitwarden/clients --id bitwarden --tag-prefix desktop-v --asset bit-Bitwarden-2026.11.2-x86_64.AppImage`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := newService()
@@ -51,6 +53,7 @@ Examples:
 				Platform:   p,
 				Asset:      asset,
 				Channel:    channel,
+				TagPrefix:  tagPrefix,
 				Prerelease: prerelease,
 				Install:    installNow,
 				Progress:   pf.Event,
@@ -72,6 +75,9 @@ Examples:
 			a := res.App
 			fmt.Printf("Added %s (%s)\n", a.ID, a.Repo)
 			fmt.Printf("  channel:  %s\n", a.Channel)
+			if a.TagPrefix != "" {
+				fmt.Printf("  tag prefix: %s\n", a.TagPrefix)
+			}
 			fmt.Printf("  asset:    %s\n", res.Chosen.Name)
 			fmt.Printf("  install:  %s\n", installDescription(a))
 			if len(res.Platforms) > 0 {
@@ -100,6 +106,7 @@ Examples:
 	cmd.Flags().StringVar(&arch, "arch", "", "target architecture (default: this machine)")
 	cmd.Flags().StringVar(&asset, "asset", "", "force a specific release asset name")
 	cmd.Flags().StringVar(&channel, "channel", "", "latest, prerelease or tag:<tag>")
+	cmd.Flags().StringVar(&tagPrefix, "tag-prefix", "", "only track releases whose tag starts with this prefix (e.g. desktop-v)")
 	cmd.Flags().BoolVar(&prerelease, "prerelease", false, "track prereleases")
 	cmd.Flags().BoolVar(&installNow, "install", false, "install immediately after adding")
 	return cmd

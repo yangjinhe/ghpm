@@ -27,9 +27,10 @@ type assetJSON struct {
 
 func newAssetsCmd() *cobra.Command {
 	var (
-		channel string
-		osName  string
-		arch    string
+		channel   string
+		tagPrefix string
+		osName    string
+		arch      string
 	)
 	cmd := &cobra.Command{
 		Use:   "assets <owner/repo>",
@@ -44,7 +45,7 @@ func newAssetsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rel, err := svc.Release(cmd.Context(), args[0], channel)
+			rel, err := svc.ReleaseWithPrefix(cmd.Context(), args[0], channel, tagPrefix)
 			if err != nil {
 				return err
 			}
@@ -104,6 +105,7 @@ func newAssetsCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&channel, "channel", "", "latest, prerelease or tag:<tag>")
+	cmd.Flags().StringVar(&tagPrefix, "tag-prefix", "", "only consider releases whose tag starts with this prefix")
 	cmd.Flags().StringVar(&osName, "os", "", "target operating system (default: this machine)")
 	cmd.Flags().StringVar(&arch, "arch", "", "target architecture (default: this machine)")
 	return cmd

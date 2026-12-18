@@ -29,6 +29,11 @@ Linux 上配置与状态在 `~/.config`、`~/.local`；macOS 上遵循系统惯�
   源码包、debug 构建、其他 OS 的产物。
 - **三种匹配配置**：按 `os/arch` 精确映射、模板占位符、正则兜底；`ghpm add`
   会根据 release 自动生成多平台映射。
+- **多产品仓库 / 带前缀 tag**：像 `bitwarden/clients` 这样同一个仓库按产品
+  发布 `desktop-v*`、`cli-v*`、`web-v*`、`browser-v*` 的 release，可用
+  `tag_prefix`（或 `ghpm add --tag-prefix`）只跟踪某一产品线；tag 里的版本
+  号（如 `desktop-v2026.11.2` → `2026.11.2`）会被正确提取并用于
+  `{version}` 模板和版本比较。`ghpm add` 也会自动记住带产品前缀的 tag。
 - **校验**：优先使用 GitHub API 的 `digest`，其次自动下载
   `checksums.txt` / `SHA256SUMS` / `*.sha256` 并核对 SHA-256。
 - **原子安装与升级**：下载到 `.part` 断点续传 → 解包到临时目录 → 原子
@@ -86,6 +91,13 @@ tar -xzf "ghpm_<version>_darwin_arm64.tar.gz" && "./ghpm_<version>_darwin_arm64/
 ./ghpm add sharkdp/fd
 ./ghpm add BurntSushi/ripgrep --arch arm64 --os linux   # 为另一台机器准备配置
 ./ghpm install
+
+# Monorepo：同一个仓库多个产品，用 tag 前缀区分，并用 --asset 选择构建变体
+./ghpm add bitwarden/clients --id bitwarden --tag-prefix desktop-v \
+  --asset bit-Bitwarden-2026.11.2-x86_64.AppImage
+./ghpm add bitwarden/clients --id bw --tag-prefix cli-v \
+  --asset bw-bit-linux-2026.11.2.zip
+./ghpm assets bitwarden/clients --tag-prefix desktop-v   # 查看某产品线的资产打分
 
 # 查看状态 / 检查更新 / 升级
 ./ghpm list
@@ -150,7 +162,7 @@ ghpm update --yes   # 自更新到最新 release
 
 | 命令 | 说明 |
 |---|---|
-| `ghpm add <owner/repo\|url>` | 解析最新 release，生成资产映射并写入配置 |
+| `ghpm add <owner/repo\|url>` | 解析最新 release，生成资产映射并写入配置；支持 `--tag-prefix`、`--asset` |
 | `ghpm install [id...]` | 安装缺失的应用；`--all` 安装/升级全部 |
 | `ghpm list [--json]` | 已配置与已安装状态 |
 | `ghpm check [id...] [--json] [--notify]` | 检查更新；`--notify` 有更新时弹桌面通知 |
@@ -159,7 +171,7 @@ ghpm update --yes   # 自更新到最新 release
 | `ghpm pin <id> [version] [--unpin]` | 固定版本/取消固定（固定后跳过更新） |
 | `ghpm remove <id...> [--purge]` | 删除文件与软链；`--purge` 同时删配置 |
 | `ghpm prune [id...] [--keep N]` | 清理旧版本目录 |
-| `ghpm assets <repo>` | 列出 release 资产及匹配打分，便于排查 |
+| `ghpm assets <repo>` | 列出 release 资产及匹配打分（支持 `--tag-prefix`），便于排查 |
 | `ghpm doctor` | 路径、权限、token、限流诊断 |
 | `ghpm config [--path]` | 查看配置文件 |
 | `ghpm tui` | 交互式终端界面 |
@@ -304,7 +316,18 @@ apps:
       type: deb
       sudo: prompt
 
-  # 6) 要求 checksum 清单带分离签名
+  # 6) 同一仓库多个产品（如 bitwarden/clients）：按 tag 前缀只跟踪一个产品线
+  - id: bitwarden
+    repo: bitwarden/clients
+    channel: latest
+    tag_prefix: desktop-v            # 只看 desktop-v*，不会跳到 web-v* / cli-v*
+    match:
+      linux/amd64: "bit-Bitwarden-{version}-x86_64.AppImage"
+      # 也可用 ghpm add --tag-prefix desktop-v 自动生成
+    install:
+      type: appimage
+
+  # 7) 要求 checksum 清单带分离签名
   - id: signed-tool
     repo: owner/signed-tool
     match:

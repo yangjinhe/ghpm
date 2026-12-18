@@ -166,37 +166,36 @@ func (c *Client) RateLimit() RateLimit {
 // "" / "latest" -> latest stable, "prerelease" -> newest non-draft,
 // "tag:v1.2.3" -> that exact tag.
 func (c *Client) ResolveRelease(ctx context.Context, repo, channel string) (*Release, error) {
-	return c.resolveRelease(ctx, repo, channel, false)
+	return c.resolveRelease(ctx, repo, channel, "", false)
 }
 
 // ResolveReleaseFresh revalidates the cached release metadata (cheap: a 304
 // does not count against the rate limit). Installs and adds use it so a
 // release published minutes ago is visible immediately.
 func (c *Client) ResolveReleaseFresh(ctx context.Context, repo, channel string) (*Release, error) {
-	return c.resolveRelease(ctx, repo, channel, true)
+	return c.resolveRelease(ctx, repo, channel, "", true)
 }
 
-func (c *Client) resolveRelease(ctx context.Context, repo, channel string, fresh bool) (*Release, error) {
+// ResolveReleaseWithPrefix is ResolveRelease restricted to releases whose
+// tag starts with tagPrefix. An empty prefix behaves exactly like
+// ResolveRelease. tag: channels still address one exact tag and ignore the
+// prefix.
+func (c *Client) ResolveReleaseWithPrefix(ctx context.Context, repo, channel, tagPrefix string) (*Release, error) {
+	return c.resolveRelease(ctx, repo, channel, tagPrefix, false)
+}
+
+// ResolveReleaseWithPrefixFresh is the revalidating variant of
+// ResolveReleaseWithPrefix.
+func (c *Client) ResolveReleaseWithPrefixFresh(ctx context.Context, repo, channel, tagPrefix string) (*Release, error) {
+	return c.resolveRelease(ctx, repo, channel, tagPrefix, true)
+}
+
+func (c *Client) resolveRelease(ctx context.Context, repo, channel, tagPrefix string, fresh bool) (*Release, error) {
 	channel = strings.TrimSpace(channel)
-	switch {
-	case channel == "", channel == "latest":
-		var rel Release
-		if err := c.getJSON(ctx, c.repoURL(repo, "/releases/latest"), &rel, fresh); err != nil {
-			return nil, err
-		}
-		return &rel, nil
-	case channel == "prerelease":
-		var rels []Release
-		if err := c.getJSON(ctx, c.repoURL(repo, "/releases?per_page=20"), &rels, fresh); err != nil {
-			return nil, err
-		}
-		for i := range rels {
-			if !rels[i].Draft {
-				return &rels[i], nil
-			}
-		}
-		return nil, fmt.Errorf("repository %s has no published releases", repo)
-	case strings.HasPrefix(channel, "tag:"):
+	tagPrefix = strings.TrimSpace(tagPrefix)
+	// The exact-tag endpoint needs no listing, so handle it before the
+	// prefix branch.
+	if strings.HasPrefix(channel, "tag:") {
 		tag := strings.TrimSpace(strings.TrimPrefix(channel, "tag:"))
 		if tag == "" {
 			return nil, errors.New("empty tag in channel")
@@ -207,7 +206,72 @@ func (c *Client) resolveRelease(ctx context.Context, repo, channel string, fresh
 		}
 		return &rel, nil
 	}
+	if tagPrefix != "" {
+		switch channel {
+		case "", "latest", "prerelease":
+			// /releases/latest ignores prefixes, so monorepos need the list
+			// endpoint. We only paginate while nothing matches to keep API
+			// usage reasonable on huge repositories.
+			return c.resolvePrefixed(ctx, repo, channel, tagPrefix, fresh)
+		}
+		return nil, fmt.Errorf("unknown channel %q", channel)
+	}
+	switch channel {
+	case "", "latest":
+		var rel Release
+		if err := c.getJSON(ctx, c.repoURL(repo, "/releases/latest"), &rel, fresh); err != nil {
+			return nil, err
+		}
+		return &rel, nil
+	case "prerelease":
+		var rels []Release
+		if err := c.getJSON(ctx, c.repoURL(repo, "/releases?per_page=20"), &rels, fresh); err != nil {
+			return nil, err
+		}
+		for i := range rels {
+			if !rels[i].Draft {
+				return &rels[i], nil
+			}
+		}
+		return nil, fmt.Errorf("repository %s has no published releases", repo)
+	}
 	return nil, fmt.Errorf("unknown channel %q", channel)
+}
+
+const (
+	releaseListPageSize = 100
+	// 5 pages = 500 releases; enough for monorepos without burning the
+	// anonymous 60/hour quota on repositories that never match the prefix.
+	releaseListMaxPages = 5
+)
+
+// resolvePrefixed lists releases and returns the newest non-draft release
+// matching tagPrefix. "latest" skips prereleases; "prerelease" accepts them.
+func (c *Client) resolvePrefixed(ctx context.Context, repo, channel, tagPrefix string, fresh bool) (*Release, error) {
+	allowPrerelease := channel == "prerelease"
+	checked := 0
+	for page := 1; page <= releaseListMaxPages; page++ {
+		u := fmt.Sprintf("%s/releases?per_page=%d&page=%d", c.repoURL(repo, ""), releaseListPageSize, page)
+		var rels []Release
+		if err := c.getJSON(ctx, u, &rels, fresh); err != nil {
+			return nil, err
+		}
+		for i := range rels {
+			rel := &rels[i]
+			checked++
+			if rel.Draft || !strings.HasPrefix(rel.TagName, tagPrefix) {
+				continue
+			}
+			if !allowPrerelease && rel.Prerelease {
+				continue
+			}
+			return rel, nil
+		}
+		if len(rels) < releaseListPageSize {
+			break
+		}
+	}
+	return nil, fmt.Errorf("repository %s has no release with tag prefix %q (%d releases checked)", repo, tagPrefix, checked)
 }
 
 // ReleaseByTag fetches one release by tag.

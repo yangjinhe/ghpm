@@ -55,6 +55,17 @@ apps:
     #   key: ~/.config/ghpm/keys/burntsushi.asc   # 公钥文件、内联公钥或指纹
     #   mode: required                            # if-available | required | skip
 
+  # 同一仓库多个产品（如 bitwarden/clients）：tag_prefix 限定只看某个产品线的 release
+  - id: bitwarden
+    repo: bitwarden/clients
+    channel: latest
+    tag_prefix: desktop-v
+    match:
+      linux/amd64: "bit-Bitwarden-{version}-x86_64.AppImage"
+      # darwin/arm64: "bit-Bitwarden-{version}-universal-mac.zip"
+    install:
+      type: appimage
+
   # macOS 上安装系统级 .pkg（会调用 sudo installer，需谨慎）
   # - id: mac-tool
   #   repo: owner/mac-tool

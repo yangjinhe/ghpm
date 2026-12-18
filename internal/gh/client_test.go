@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -94,6 +95,67 @@ func TestPrereleaseSelection(t *testing.T) {
 	}
 	if rel.TagName != "v2.0.0-rc1" {
 		t.Errorf("tag = %q", rel.TagName)
+	}
+}
+
+func TestResolveReleaseWithTagPrefix(t *testing.T) {
+	var pageCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/mono/releases/latest":
+			t.Error("/releases/latest must not be called when a tag prefix is set")
+			http.NotFound(w, r)
+		case "/repos/acme/mono/releases":
+			page := r.URL.Query().Get("page")
+			if page == "1" {
+				atomic.AddInt32(&pageCalls, 1)
+				// A full page with only non-matching tags forces pagination.
+				rels := make([]map[string]any, 0, 100)
+				for i := 0; i < 100; i++ {
+					rels = append(rels, map[string]any{
+						"tag_name": "web-v1.0." + fmt.Sprint(i), "draft": false,
+					})
+				}
+				_ = json.NewEncoder(w).Encode(rels)
+				return
+			}
+			atomic.AddInt32(&pageCalls, 1)
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"tag_name": "desktop-v2.0.0-rc1", "draft": false, "prerelease": true},
+				{"tag_name": "desktop-v9.9.9", "draft": true},
+				{"tag_name": "desktop-v1.1.0", "draft": false},
+				{"tag_name": "desktop-v1.0.0", "draft": false},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c, err := New(config.GitHub{APIBase: srv.URL}, "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	rel, err := c.ResolveReleaseWithPrefix(ctx, "acme/mono", "latest", "desktop-v")
+	if err != nil {
+		t.Fatalf("latest: %v", err)
+	}
+	if rel.TagName != "desktop-v1.1.0" {
+		t.Errorf("latest prefixed tag = %q, want desktop-v1.1.0", rel.TagName)
+	}
+	if atomic.LoadInt32(&pageCalls) != 2 {
+		t.Errorf("page calls = %d, want 2", pageCalls)
+	}
+	rel, err = c.ResolveReleaseWithPrefix(ctx, "acme/mono", "prerelease", "desktop-v")
+	if err != nil {
+		t.Fatalf("prerelease: %v", err)
+	}
+	if rel.TagName != "desktop-v2.0.0-rc1" {
+		t.Errorf("prerelease prefixed tag = %q, want desktop-v2.0.0-rc1", rel.TagName)
+	}
+	if _, err := c.ResolveReleaseWithPrefix(ctx, "acme/mono", "latest", "cli-v"); err == nil ||
+		!strings.Contains(err.Error(), "cli-v") {
+		t.Errorf("missing prefix error = %v", err)
 	}
 }
 

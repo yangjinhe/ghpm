@@ -263,10 +263,11 @@ type idsRequest struct {
 }
 
 type addRequest struct {
-	Repo    string `json:"repo"`
-	ID      string `json:"id"`
-	Install bool   `json:"install"`
-	Channel string `json:"channel"`
+	Repo      string `json:"repo"`
+	ID        string `json:"id"`
+	Install   bool   `json:"install"`
+	Channel   string `json:"channel"`
+	TagPrefix string `json:"tag_prefix"`
 }
 
 type rollbackRequest struct {
@@ -388,7 +389,7 @@ func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		j.setStatus("running")
 		res, err := s.svc.Add(s.context(), app.AddOptions{
-			Input: req.Repo, ID: req.ID, Channel: req.Channel,
+			Input: req.Repo, ID: req.ID, Channel: req.Channel, TagPrefix: req.TagPrefix,
 			Install: req.Install, Progress: j.progress(),
 		})
 		if err != nil {

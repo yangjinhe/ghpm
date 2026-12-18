@@ -142,8 +142,13 @@ func classifyFormat(name string) Format {
 		return FormatAppImage
 	case platform.IsArchiveExt(lower):
 		return FormatArchive
+	// Store packages and update metadata (Electron blockmaps etc.) are not
+	// installable by ghpm; keep them out of platform scoring.
 	case strings.HasSuffix(lower, ".apk"), strings.HasSuffix(lower, ".snap"),
 		strings.HasSuffix(lower, ".flatpak"), strings.HasSuffix(lower, ".nupkg"),
+		strings.HasSuffix(lower, ".appx"), strings.HasSuffix(lower, ".msix"),
+		strings.HasSuffix(lower, ".msi"), strings.HasSuffix(lower, ".blockmap"),
+		strings.HasSuffix(lower, ".zsync"),
 		strings.HasSuffix(lower, ".json"), strings.HasSuffix(lower, ".txt"),
 		strings.HasSuffix(lower, ".yml"), strings.HasSuffix(lower, ".yaml"),
 		strings.HasSuffix(lower, ".md"), strings.HasSuffix(lower, ".html"):

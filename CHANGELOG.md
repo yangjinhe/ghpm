@@ -1,5 +1,24 @@
 # Changelog
 
+## 未发布
+
+### 新增
+
+- **多产品仓库与带前缀 tag**：像 `bitwarden/clients` 一样在一个仓库里按
+  `desktop-v*`、`cli-v*`、`web-v*` 分别发布多个产品的仓库，现在可以用
+  `tag_prefix` 配置或 `ghpm add --tag-prefix <prefix>`、`ghpm assets
+  --tag-prefix <prefix>` 只跟踪指定产品线。`ghpm add` 还会从
+  `desktop-v2026.11.2` 这类 tag 自动推断并记住 `tag_prefix`。
+- **从带前缀的 tag 提取版本号**：`desktop-v2026.11.2`、`release-1.2.3`
+  等 tag 现在会提取出 `2026.11.2` / `1.2.3`，`{version}` 模板、语义化版本
+  比较、更新检查和回滚都能正常工作；此前生成的资产名会写死当前版本号，
+  升级时找不到资产。
+
+### 修复
+
+- 资产打分不再把 `.blockmap`、`.appx`、`.msix`、`.msi`、`.zsync` 当作可安装
+  程序，避免在 Electron 类 release 中误选或干扰排序。
+
 ## v0.5.1 (2026-11-19)
 
 ### 修复

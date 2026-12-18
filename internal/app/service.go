@@ -133,13 +133,42 @@ func (p ProgressFunc) emit(e Event) {
 	}
 }
 
-// VersionFromTag strips a leading v/V when followed by a digit.
+// versionInTag locates a dotted version anywhere in a tag. The match also
+// consumes the separator before an optional v so the prefix before the
+// version can be recovered from the capture offset.
+var versionInTag = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])v?(\d+(?:\.\d+)+(?:[-+][0-9a-z][0-9a-z.+-]*)?)`)
+
+// VersionFromTag extracts the version part of a tag. Besides v1.2.3 it handles
+// monorepo tags such as desktop-v2026.11.2 and release-1.2.3-rc1, otherwise
+// {version} templating and semver comparisons break for those repositories.
 func VersionFromTag(tag string) string {
 	t := strings.TrimSpace(tag)
+	if m := versionInTag.FindStringSubmatch(t); len(m) == 2 {
+		return m[1]
+	}
 	if len(t) > 1 && (t[0] == 'v' || t[0] == 'V') && t[1] >= '0' && t[1] <= '9' {
 		return t[1:]
 	}
 	return t
+}
+
+// TagPrefixFromTag derives the product prefix of a tag (desktop-v2026.11.2 ->
+// desktop-v). Bare "v1.2.3" style tags return "" because pinning those to a
+// prefix would break repositories that do not always include the "v".
+func TagPrefixFromTag(tag string) string {
+	t := strings.TrimSpace(tag)
+	m := versionInTag.FindStringSubmatchIndex(t)
+	if len(m) < 4 || m[2] <= 0 {
+		return ""
+	}
+	prefix := t[:m[2]]
+	core := strings.TrimRight(prefix, "vV")
+	// Require a product separator; otherwise "release1.2.3" or odd tags would
+	// become sticky prefixes by accident.
+	if !strings.ContainsAny(core, "-_./") {
+		return ""
+	}
+	return prefix
 }
 
 // AddOptions configures `ghpm add`.
@@ -149,6 +178,7 @@ type AddOptions struct {
 	Platform   platform.Platform
 	Asset      string
 	Channel    string
+	TagPrefix  string
 	Prerelease bool
 	Install    bool
 	Progress   ProgressFunc
@@ -208,11 +238,18 @@ func (s *Service) Add(ctx context.Context, opts AddOptions) (*AddResult, error) 
 	if channel != "latest" && channel != "prerelease" && !strings.HasPrefix(channel, "tag:") {
 		return nil, fmt.Errorf("channel must be latest, prerelease or tag:<tag>")
 	}
-	rel, err := s.GH.ResolveReleaseFresh(ctx, repo, channel)
+	tagPrefix := strings.TrimSpace(opts.TagPrefix)
+	rel, err := s.GH.ResolveReleaseWithPrefixFresh(ctx, repo, channel, tagPrefix)
 	if err != nil {
 		return nil, err
 	}
 	tag := rel.TagName
+	// Monorepos tag releases per product (desktop-v*, cli-v*, ...). Remember
+	// the product prefix so later checks stay in the same release series even
+	// when another product publishes a newer release.
+	if tagPrefix == "" && !strings.HasPrefix(channel, "tag:") {
+		tagPrefix = TagPrefixFromTag(tag)
+	}
 	ver := VersionFromTag(tag)
 	target := opts.Platform
 	if target.OS == "" || target.Arch == "" {
@@ -234,11 +271,12 @@ func (s *Service) Add(ctx context.Context, opts AddOptions) (*AddResult, error) 
 		return nil, fmt.Errorf("%s %s: %w (assets: %s)", repo, tag, err, strings.Join(rel.AssetNames(), ", "))
 	}
 	a := config.App{
-		ID:      id,
-		Repo:    repo,
-		Channel: channel,
-		Match:   gen.Match,
-		Install: gen.Install,
+		ID:        id,
+		Repo:      repo,
+		Channel:   channel,
+		TagPrefix: tagPrefix,
+		Match:     gen.Match,
+		Install:   gen.Install,
 	}
 	s.Cfg.Apps = append(s.Cfg.Apps, a)
 	if err := s.Cfg.Save(); err != nil {
@@ -299,7 +337,7 @@ func (s *Service) InstallOne(ctx context.Context, id string, opts InstallOptions
 		channel = "tag:" + opts.Tag
 	}
 	opts.Progress.emit(Event{Kind: "resolve", ID: id, Message: "resolving " + app.Repo})
-	rel, err := s.GH.ResolveReleaseFresh(ctx, app.Repo, channel)
+	rel, err := s.GH.ResolveReleaseWithPrefixFresh(ctx, app.Repo, channel, app.TagPrefix)
 	if err != nil {
 		res.Err = err
 		opts.Progress.emit(Event{Kind: "error", ID: id, Err: err})
@@ -726,9 +764,9 @@ func (s *Service) check(ctx context.Context, ids []string, progress ProgressFunc
 			var rel *gh.Release
 			var err error
 			if fresh {
-				rel, err = s.GH.ResolveReleaseFresh(ctx, a.Repo, a.Channel)
+				rel, err = s.GH.ResolveReleaseWithPrefixFresh(ctx, a.Repo, a.Channel, a.TagPrefix)
 			} else {
-				rel, err = s.GH.ResolveRelease(ctx, a.Repo, a.Channel)
+				rel, err = s.GH.ResolveReleaseWithPrefix(ctx, a.Repo, a.Channel, a.TagPrefix)
 			}
 			if err != nil {
 				r.Err = err
@@ -766,6 +804,11 @@ func (s *Service) batchLatestTags(ctx context.Context, apps []config.App, st *st
 	var repos []string
 	for _, a := range apps {
 		if ch := a.Channel; ch != "" && ch != "latest" {
+			continue
+		}
+		// GraphQL latestRelease cannot filter by tag prefix, so prefixed
+		// monorepo apps must go through the REST listing path in check.
+		if strings.TrimSpace(a.TagPrefix) != "" {
 			continue
 		}
 		if rec := st.Apps[a.ID]; rec != nil && rec.Pinned {
@@ -1168,11 +1211,17 @@ func (s *Service) Views() ([]AppView, error) {
 
 // Release fetches a release for inspection (used by `ghpm assets`).
 func (s *Service) Release(ctx context.Context, repo, channel string) (*gh.Release, error) {
+	return s.ReleaseWithPrefix(ctx, repo, channel, "")
+}
+
+// ReleaseWithPrefix fetches the release selected by channel, optionally
+// restricted to tags starting with tagPrefix.
+func (s *Service) ReleaseWithPrefix(ctx context.Context, repo, channel, tagPrefix string) (*gh.Release, error) {
 	repo, err := config.ParseRepo(repo)
 	if err != nil {
 		return nil, err
 	}
-	return s.GH.ResolveRelease(ctx, repo, channel)
+	return s.GH.ResolveReleaseWithPrefix(ctx, repo, channel, tagPrefix)
 }
 
 // Doctor reports environment diagnostics.

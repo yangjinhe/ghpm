@@ -29,6 +29,7 @@ import (
 
 	"ghpm/internal/config"
 	"ghpm/internal/platform"
+	"ghpm/internal/resolver"
 	"ghpm/internal/signature"
 	"ghpm/internal/state"
 )
@@ -520,6 +521,153 @@ func TestCheckUsesGraphQLBatch(t *testing.T) {
 	}
 	if restCalls.Load() != 0 {
 		t.Errorf("rest calls = %d, want 0", restCalls.Load())
+	}
+}
+
+func TestVersionFromTagAndPrefix(t *testing.T) {
+	cases := []struct {
+		tag, version, prefix string
+	}{
+		{"v1.2.3", "1.2.3", ""},
+		{"V2.0.0", "2.0.0", ""},
+		{"2026.11.2", "2026.11.2", ""},
+		{"desktop-v2026.11.2", "2026.11.2", "desktop-v"},
+		{"cli-v2026.11.2-beta.1", "2026.11.2-beta.1", "cli-v"},
+		{"release-1.2.3", "1.2.3", "release-"},
+		{"app_v1.0.0", "1.0.0", "app_v"},
+		{"nightly-2", "nightly-2", ""},
+		{"plain", "plain", ""},
+	}
+	for _, c := range cases {
+		if got := VersionFromTag(c.tag); got != c.version {
+			t.Errorf("VersionFromTag(%q) = %q, want %q", c.tag, got, c.version)
+		}
+		if got := TagPrefixFromTag(c.tag); got != c.prefix {
+			t.Errorf("TagPrefixFromTag(%q) = %q, want %q", c.tag, got, c.prefix)
+		}
+	}
+}
+
+// monorepoRelease builds a release body in the shape bitwarden/clients uses:
+// several products share one repository, each with its own tag prefix.
+func monorepoRelease(tag, version string, web bool) map[string]any {
+	var names []string
+	if web {
+		names = []string{"web-" + version + "-selfhosted-open-source.zip"}
+	} else {
+		names = []string{
+			"bit-Bitwarden-" + version + "-x86_64.AppImage",
+			"oss-Bitwarden-" + version + "-x86_64.AppImage",
+			"bit-Bitwarden-" + version + "-amd64.deb",
+			"bit-Bitwarden-" + version + "-universal.dmg",
+			"bit-Bitwarden-" + version + "-universal.dmg.blockmap",
+		}
+	}
+	assets := make([]map[string]any, 0, len(names))
+	for i, name := range names {
+		assets = append(assets, map[string]any{
+			"id": i + 1, "name": name, "size": 1,
+			"browser_download_url": "https://example.invalid/" + name,
+			"url":                  "https://example.invalid/api/" + name,
+		})
+	}
+	return map[string]any{
+		"tag_name": tag, "name": tag, "draft": false, "prerelease": false,
+		"assets": assets,
+	}
+}
+
+func TestMonorepoTagPrefixAddAndCheck(t *testing.T) {
+	var mu sync.Mutex
+	desktopVersion := "2026.11.2"
+	var latestHits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/mono/releases/latest":
+			atomic.AddInt32(&latestHits, 1)
+			_ = json.NewEncoder(w).Encode(monorepoRelease("web-v2026.12.9", "2026.12.9", true))
+		case "/repos/acme/mono/releases":
+			mu.Lock()
+			v := desktopVersion
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				monorepoRelease("web-v2026.12.9", "2026.12.9", true),
+				monorepoRelease("desktop-v"+v, v, false),
+			})
+		case "/repos/acme/auto/releases/latest":
+			_ = json.NewEncoder(w).Encode(monorepoRelease("desktop-v2026.11.2", "2026.11.2", false))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	paths, _ := testConfig(t, srv.URL)
+	svc, err := New(Options{ConfigPath: paths.ConfigFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	linuxAMD := platform.Platform{OS: "linux", Arch: "amd64"}
+
+	res, err := svc.Add(ctx, AddOptions{
+		Input: "acme/mono", ID: "bitwarden", Platform: linuxAMD,
+		TagPrefix: "desktop-v", Asset: "bit-Bitwarden-2026.11.2-x86_64.AppImage",
+	})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if atomic.LoadInt32(&latestHits) != 0 {
+		t.Errorf("/releases/latest must not be used when tag_prefix is set")
+	}
+	if res.App.TagPrefix != "desktop-v" {
+		t.Errorf("tag_prefix = %q", res.App.TagPrefix)
+	}
+	// The tag prefix must not leak into the templated asset name: the next
+	// desktop-v release has to resolve through the same {version} pattern.
+	wantPattern := "bit-Bitwarden-{version}-x86_64.AppImage"
+	if got := res.App.Match.Platforms["linux/amd64"]; got != wantPattern {
+		t.Errorf("match pattern = %q, want %q", got, wantPattern)
+	}
+	loaded, err := config.Load(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Apps) != 1 || loaded.Apps[0].TagPrefix != "desktop-v" {
+		t.Fatalf("persisted app = %+v", loaded.Apps)
+	}
+
+	// A newer web release and a newer desktop release: check must follow the
+	// desktop series, not the repository's overall latest release.
+	mu.Lock()
+	desktopVersion = "2026.12.0"
+	mu.Unlock()
+	checks := svc.CheckFresh(ctx, []string{"bitwarden"}, nil)
+	if len(checks) != 1 || checks[0].Err != nil {
+		t.Fatalf("check: %+v", checks)
+	}
+	if checks[0].LatestTag != "desktop-v2026.12.0" || checks[0].LatestVersion != "2026.12.0" {
+		t.Errorf("check result = %+v", checks[0])
+	}
+	newName := "bit-Bitwarden-2026.12.0-x86_64.AppImage"
+	got, err := resolver.Resolve(*svc.Cfg.AppByID("bitwarden"),
+		[]string{newName, "oss-Bitwarden-2026.12.0-x86_64.AppImage"},
+		linuxAMD, "desktop-v2026.12.0", VersionFromTag("desktop-v2026.12.0"))
+	if err != nil || got != newName {
+		t.Errorf("resolve next version = %q, %v", got, err)
+	}
+
+	// Without --tag-prefix the product prefix is inferred from the resolved
+	// tag so later updates cannot drift to another product in the same repo.
+	res, err = svc.Add(ctx, AddOptions{
+		Input: "acme/auto", ID: "autoapp", Platform: linuxAMD,
+		Asset: "bit-Bitwarden-2026.11.2-x86_64.AppImage",
+	})
+	if err != nil {
+		t.Fatalf("add auto prefix: %v", err)
+	}
+	if res.App.TagPrefix != "desktop-v" {
+		t.Errorf("inferred tag_prefix = %q, want desktop-v", res.App.TagPrefix)
 	}
 }
 

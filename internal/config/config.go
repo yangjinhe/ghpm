@@ -160,9 +160,13 @@ type Install struct {
 
 // App is one managed GitHub project.
 type App struct {
-	ID          string           `yaml:"id"`
-	Repo        string           `yaml:"repo"`
-	Channel     string           `yaml:"channel,omitempty"` // latest | prerelease | tag:vX.Y.Z
+	ID      string `yaml:"id"`
+	Repo    string `yaml:"repo"`
+	Channel string `yaml:"channel,omitempty"` // latest | prerelease | tag:vX.Y.Z
+	// TagPrefix limits latest/prerelease lookups to tags with this prefix.
+	// Monorepos such as bitwarden/clients publish several products as
+	// desktop-v*, cli-v*, web-v*, so "latest" alone would jump between them.
+	TagPrefix   string           `yaml:"tag_prefix,omitempty"`
 	Description string           `yaml:"description,omitempty"`
 	Match       Match            `yaml:"match"`
 	Install     Install          `yaml:"install,omitempty"`

@@ -345,6 +345,42 @@ func TestPkgAndDmgClassification(t *testing.T) {
 	}
 }
 
+func TestGeneratePrefixedTagVariant(t *testing.T) {
+	linuxAMD := platform.Platform{OS: "linux", Arch: "amd64"}
+	names := []string{
+		"bit-Bitwarden-2026.11.2-x86_64.AppImage",
+		"oss-Bitwarden-2026.11.2-x86_64.AppImage",
+		"bit-Bitwarden-2026.11.2-amd64.deb",
+		"bit-Bitwarden-2026.11.2-universal.dmg",
+		"bit-Bitwarden-2026.11.2-universal.dmg.blockmap",
+		"bit-Bitwarden-2026.11.2-x64.appx",
+		"bit-Bitwarden-Offline-Installer-2026.11.2-x64.zip",
+	}
+	gen, err := Generate(names, linuxAMD, "desktop-v2026.11.2", "2026.11.2",
+		"bit-Bitwarden-2026.11.2-x86_64.AppImage", "gnu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen.Chosen.Name != "bit-Bitwarden-2026.11.2-x86_64.AppImage" {
+		t.Errorf("chosen = %q", gen.Chosen.Name)
+	}
+	want := "bit-Bitwarden-{version}-x86_64.AppImage"
+	if got := gen.Match.Platforms["linux/amd64"]; got != want {
+		t.Errorf("match[linux/amd64] = %q, want %q", got, want)
+	}
+	if gen.Install.Type != "appimage" {
+		t.Errorf("install type = %q, want appimage", gen.Install.Type)
+	}
+	for _, name := range []string{
+		"bit-Bitwarden-2026.11.2-universal.dmg.blockmap",
+		"bit-Bitwarden-2026.11.2-x64.appx",
+	} {
+		if _, ok := Score(name, linuxAMD, Options{}); ok {
+			t.Errorf("%s must not be installable", name)
+		}
+	}
+}
+
 func TestGenerateDMGOnly(t *testing.T) {
 	arm := platform.Platform{OS: "darwin", Arch: "arm64"}
 	names := []string{
