@@ -23,6 +23,7 @@ type Paths struct {
 	CacheDir   string
 	BinDir     string
 	AppsDir    string // macOS: where .app bundle links live
+	MenuDir    string // Linux: XDG applications; Windows: Start Menu Programs
 	StateFile  string
 	LogDir     string
 }
@@ -83,11 +84,25 @@ func defaultPaths(goos, home string, getenv func(string) string) Paths {
 		binDir = expandHome(env)
 	}
 	appsDir := ""
-	if goos == "darwin" {
+	menuDir := ""
+	switch goos {
+	case "darwin":
 		appsDir = "/Applications"
+	case "linux":
+		// freedesktop.org menu entries live in $XDG_DATA_HOME/applications.
+		menuDir = filepath.Join(dataHome, "applications")
+	case "windows":
+		appData := getenv("APPDATA")
+		if appData == "" {
+			appData = filepath.Join(home, "AppData", "Roaming")
+		}
+		menuDir = filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs")
 	}
 	if env := getenv("GHPM_APPS_DIR"); env != "" {
 		appsDir = expandHome(env)
+	}
+	if env := getenv("GHPM_MENU_DIR"); env != "" {
+		menuDir = expandHome(env)
 	}
 	return Paths{
 		ConfigDir:  configDir,
@@ -96,6 +111,7 @@ func defaultPaths(goos, home string, getenv func(string) string) Paths {
 		CacheDir:   filepath.Join(cacheHome, "ghpm"),
 		BinDir:     binDir,
 		AppsDir:    appsDir,
+		MenuDir:    menuDir,
 		StateFile:  filepath.Join(dataDir, "state.db"),
 		LogDir:     filepath.Join(stateHome, "ghpm"),
 	}
@@ -123,12 +139,13 @@ type Defaults struct {
 	BinDir      string `yaml:"bin_dir,omitempty"`
 	DataDir     string `yaml:"data_dir,omitempty"`
 	AppsDir     string `yaml:"apps_dir,omitempty"`    // macOS .app link directory
+	MenuDir     string `yaml:"menu_dir,omitempty"`    // Linux .desktop / Windows Start Menu dir
 	Verify      string `yaml:"verify,omitempty"`      // required | if-available | skip
 	Prefer      string `yaml:"prefer,omitempty"`      // gnu | musl
 	Prerelease  bool   `yaml:"prerelease,omitempty"`  // default channel for new apps
 	Concurrency int    `yaml:"concurrency,omitempty"` // parallel downloads
 	Proxy       string `yaml:"proxy,omitempty"`       // http(s) proxy URL
-	PruneKeep   int    `yaml:"prune_keep,omitempty"`  // versions kept per app after upgrade
+	PruneKeep   int    `yaml:"prune_keep,omitempty"`  // versions kept per app (0 = current only, -1 = keep all)
 	GitHub      GitHub `yaml:"github,omitempty"`
 }
 
@@ -156,6 +173,10 @@ type Install struct {
 	Sudo        string   `yaml:"sudo,omitempty"` // never | prompt | always
 	Args        []string `yaml:"args,omitempty"`
 	AllowScript bool     `yaml:"allow_scripts,omitempty"`
+	// Menu controls Windows/Linux application menu entries: auto (default),
+	// always or never. MenuName overrides the label shown in the menu.
+	Menu     string `yaml:"menu,omitempty"`
+	MenuName string `yaml:"menu_name,omitempty"`
 }
 
 // App is one managed GitHub project.
@@ -197,10 +218,10 @@ func DefaultsConfig(paths Paths) *Config {
 			BinDir:      paths.BinDir,
 			DataDir:     paths.DataDir,
 			AppsDir:     paths.AppsDir,
+			MenuDir:     paths.MenuDir,
 			Verify:      "if-available",
 			Prefer:      "gnu",
 			Concurrency: 4,
-			PruneKeep:   3,
 			GitHub: GitHub{
 				TokenEnv:    "GITHUB_TOKEN",
 				APIBase:     "https://api.github.com",
@@ -250,14 +271,14 @@ func applyDefaults(c *Config) {
 	if d.AppsDir == "" {
 		d.AppsDir = c.Source.AppsDir
 	}
+	if d.MenuDir == "" {
+		d.MenuDir = c.Source.MenuDir
+	}
 	if d.Verify == "" {
 		d.Verify = "if-available"
 	}
 	if d.Concurrency <= 0 {
 		d.Concurrency = 4
-	}
-	if d.PruneKeep <= 0 {
-		d.PruneKeep = 3
 	}
 	if d.GitHub.TokenEnv == "" {
 		d.GitHub.TokenEnv = "GITHUB_TOKEN"
@@ -271,6 +292,7 @@ func applyDefaults(c *Config) {
 	d.BinDir = expandHome(d.BinDir)
 	d.DataDir = expandHome(d.DataDir)
 	d.AppsDir = expandHome(d.AppsDir)
+	d.MenuDir = expandHome(d.MenuDir)
 }
 
 // ExpandPaths fills unset per-app values.
@@ -278,6 +300,7 @@ func (c *Config) ExpandPaths() {
 	c.Defaults.BinDir = expandHome(c.Defaults.BinDir)
 	c.Defaults.DataDir = expandHome(c.Defaults.DataDir)
 	c.Defaults.AppsDir = expandHome(c.Defaults.AppsDir)
+	c.Defaults.MenuDir = expandHome(c.Defaults.MenuDir)
 	if c.Defaults.BinDir == "" {
 		c.Defaults.BinDir = c.Source.BinDir
 	}
@@ -287,10 +310,18 @@ func (c *Config) ExpandPaths() {
 	if c.Defaults.AppsDir == "" {
 		c.Defaults.AppsDir = c.Source.AppsDir
 	}
+	if c.Defaults.MenuDir == "" {
+		c.Defaults.MenuDir = c.Source.MenuDir
+	}
 }
 
 // Validate checks the fields that would otherwise fail deep inside an install.
 func (c *Config) Validate() error {
+	// Negative values other than -1 are meaningless: -1 explicitly means
+	// "never prune", while 0 keeps just the installed version.
+	if c.Defaults.PruneKeep < -1 {
+		return fmt.Errorf("defaults.prune_keep must be >= 0, or -1 to keep every version")
+	}
 	seen := map[string]bool{}
 	for i, a := range c.Apps {
 		if a.ID == "" {
@@ -321,6 +352,11 @@ func (c *Config) Validate() error {
 		case "", "binary", "archive", "app", "pkg", "dmg", "deb", "rpm", "appimage", "script":
 		default:
 			return fmt.Errorf("app %q: unknown install.type %q", a.ID, a.Install.Type)
+		}
+		switch strings.ToLower(strings.TrimSpace(a.Install.Menu)) {
+		case "", "auto", "always", "never":
+		default:
+			return fmt.Errorf("app %q: install.menu must be auto, always or never", a.ID)
 		}
 		if err := a.Signature.Validate(a.ID); err != nil {
 			return err

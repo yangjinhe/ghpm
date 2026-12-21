@@ -1,8 +1,8 @@
 .nh
-.TH "GHPM" "1" "Nov 2026" "ghpm" "ghpm manual"
+.TH "GHPM" "1" "Dec 2026" "ghpm" "ghpm manual"
 
 .SH NAME
-ghpm-prune - Delete old installed versions
+ghpm-prune - Delete old installed versions (all apps when no id is given)
 
 
 .SH SYNOPSIS
@@ -10,7 +10,7 @@ ghpm-prune - Delete old installed versions
 
 
 .SH DESCRIPTION
-Delete old installed versions
+Delete old version directories. The count is controlled by defaults.prune_keep: 0 (the default) keeps only the current version, N keeps the newest N versions including the current one, and -1 keeps everything. Pass app ids to limit the cleanup, or leave them out to clean every app in one go.
 
 
 .SH OPTIONS
@@ -19,7 +19,7 @@ Delete old installed versions
 
 .PP
 \fB--keep\fP=0
-	number of versions to keep (default from config)
+	versions to keep including the current one (default from prune_keep)
 
 .PP
 \fB-y\fP, \fB--yes\fP[=false]

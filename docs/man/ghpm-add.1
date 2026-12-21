@@ -1,5 +1,5 @@
 .nh
-.TH "GHPM" "1" "Nov 2026" "ghpm" "ghpm manual"
+.TH "GHPM" "1" "Dec 2026" "ghpm" "ghpm manual"
 
 .SH NAME
 ghpm-add - Configure a GitHub project and pick the right assets
@@ -18,6 +18,7 @@ Examples:
   ghpm add jesseduffield/lazygit
   ghpm add https://github.com/sharkdp/fd --install
   ghpm add BurntSushi/ripgrep --arch arm64 --os linux
+  ghpm add bitwarden/clients --id bitwarden --tag-prefix desktop-v --asset bit-Bitwarden-2026.11.2-x86_64.AppImage
 
 
 .SH OPTIONS
@@ -51,6 +52,10 @@ Examples:
 .PP
 \fB--prerelease\fP[=false]
 	track prereleases
+
+.PP
+\fB--tag-prefix\fP=""
+	only track releases whose tag starts with this prefix (e.g. desktop-v)
 
 
 .SH OPTIONS INHERITED FROM PARENT COMMANDS

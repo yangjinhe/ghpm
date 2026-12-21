@@ -21,6 +21,7 @@ import (
 	"ghpm/internal/archive"
 	"ghpm/internal/config"
 	"ghpm/internal/download"
+	"ghpm/internal/menu"
 	"ghpm/internal/platform"
 )
 
@@ -37,7 +38,11 @@ type Request struct {
 	DataDir   string
 	BinDir    string
 	AppsDir   string
+	MenuDir   string
 	CacheDir  string
+	// PreviousMenuPath is the launcher recorded for an earlier install of
+	// this app; it is replaced or removed when the entry changes or is disabled.
+	PreviousMenuPath string
 	// ReservedLinks maps absolute link paths to the app id that owns them.
 	// It keeps two apps from silently sharing one symlink.
 	ReservedLinks map[string]string
@@ -62,6 +67,7 @@ type Result struct {
 	BinPath  string
 	BinRel   string
 	LinkPath string
+	MenuPath string
 	Versions []string
 	Removed  []string
 	Warnings []string
@@ -310,14 +316,108 @@ func Install(ctx context.Context, fetcher *download.Fetcher, req Request) (res R
 	res.BinPath = binAbs
 	res.BinRel = binRel
 	res.LinkPath = linkPath
+	menuPath, menuWarnings := installMenu(ctx, req, typeName, versionDir, binAbs, linkPath)
+	res.MenuPath = menuPath
+	res.Warnings = append(res.Warnings, menuWarnings...)
 	res.Versions = listVersions(appDir)
 
+	// prune_keep counts the version directories left on disk, including the
+	// freshly installed one. 0 therefore keeps only the current version, and a
+	// negative value disables automatic pruning entirely.
 	keep := req.PruneKeep
-	if keep <= 0 {
-		keep = 3
+	if keep == 0 {
+		keep = 1
 	}
-	res.Versions, res.Removed = prune(appDir, res.Versions, keep, ver)
+	if keep > 0 {
+		res.Versions, res.Removed = prune(appDir, res.Versions, keep, ver)
+	}
 	return res, nil
+}
+
+// installMenu creates (or removes) the per-user Linux/Windows application menu
+// entry. Auto mode covers AppImages, archives shipping a .desktop file, and
+// Windows GUI (PE subsystem 2) executables; CLI tools stay out of the menu.
+// Menu failures are reported as warnings so the app itself remains installed.
+func installMenu(ctx context.Context, req Request, typeName, versionDir, binAbs, linkPath string) (string, []string) {
+	osName := runtime.GOOS
+	if osName != "linux" && osName != "windows" {
+		// macOS uses the .app bundle link in /Applications instead.
+		return "", nil
+	}
+	var warnings []string
+	mode := strings.ToLower(strings.TrimSpace(req.App.Install.Menu))
+	wanted := false
+	desktopName := ""
+	switch mode {
+	case "always":
+		wanted = true
+	case "never":
+		wanted = false
+	default:
+		switch osName {
+		case "linux":
+			switch typeName {
+			case "appimage":
+				wanted = true
+			case "archive":
+				// Archives for GUI apps usually ship a .desktop file; its
+				// Name field is also a better label than the repository name.
+				if name, ok := menu.DesktopInfo(versionDir); ok {
+					wanted = true
+					desktopName = name
+				}
+			}
+		case "windows":
+			if strings.HasSuffix(strings.ToLower(binAbs), ".exe") && menu.IsWindowsGUIExecutable(binAbs) {
+				wanted = true
+			}
+		}
+	}
+	if !wanted {
+		if req.PreviousMenuPath != "" {
+			if err := menu.Remove(req.PreviousMenuPath); err != nil {
+				warnings = append(warnings, fmt.Sprintf("could not remove old menu entry %s: %v", req.PreviousMenuPath, err))
+			}
+		}
+		return "", warnings
+	}
+	if strings.TrimSpace(req.MenuDir) == "" {
+		return req.PreviousMenuPath, append(warnings, "menu entry skipped: defaults.menu_dir is empty")
+	}
+	name := menu.DisplayName(req.App.Repo, req.App.ID, req.App.Install.MenuName)
+	if req.App.Install.MenuName == "" && desktopName != "" {
+		name = desktopName
+	}
+	entry := menu.Entry{
+		ID:         req.App.ID,
+		Name:       name,
+		Comment:    req.App.Description,
+		Categories: "Utility;",
+	}
+	if osName == "windows" {
+		// Portable Windows apps keep DLLs/resources next to the exe, so the
+		// shortcut targets the versioned binary and uses its directory as cwd.
+		entry.Exec = binAbs
+		entry.WorkDir = versionDir
+		entry.Icon = binAbs
+	} else {
+		// The stable bin-dir symlink survives upgrades and rollbacks.
+		entry.Exec = linkPath
+	}
+	path, menuWarnings, err := menu.Create(ctx, menu.Options{
+		OS: osName, Dir: req.MenuDir, OldPath: req.PreviousMenuPath,
+	}, entry)
+	warnings = append(warnings, menuWarnings...)
+	if err != nil {
+		warnings = append(warnings, fmt.Sprintf("could not create menu entry: %v", err))
+		if req.PreviousMenuPath != "" {
+			if _, statErr := os.Stat(req.PreviousMenuPath); statErr == nil {
+				return req.PreviousMenuPath, warnings
+			}
+		}
+		return "", warnings
+	}
+	return path, warnings
 }
 
 func inferType(asset string) string {
@@ -515,28 +615,30 @@ func sortVersions(vs []string) {
 	})
 }
 
-// prune removes the oldest version directories beyond keep, never touching
-// current.
+// prune removes old version directories, keeping the newest keep entries plus
+// the version currently linked. Keeping current even when it is older than the
+// newest directory makes "prune" safe right after a rollback.
 func prune(appDir string, versions []string, keep int, current string) (kept, removed []string) {
-	kept = append([]string{}, versions...)
 	if keep < 1 {
 		keep = 1
 	}
-	for len(kept) > keep {
-		idx := -1
-		for i, v := range kept {
-			if v != current {
-				idx = i
-				break
-			}
+	ordered := append([]string{}, versions...)
+	sortVersions(ordered)
+	retain := map[string]bool{current: true}
+	start := len(ordered) - keep
+	if start < 0 {
+		start = 0
+	}
+	for _, v := range ordered[start:] {
+		retain[v] = true
+	}
+	for _, v := range ordered {
+		if retain[v] {
+			kept = append(kept, v)
+			continue
 		}
-		if idx < 0 {
-			break
-		}
-		victim := kept[idx]
-		_ = os.RemoveAll(filepath.Join(appDir, victim))
-		kept = append(kept[:idx], kept[idx+1:]...)
-		removed = append(removed, victim)
+		_ = os.RemoveAll(filepath.Join(appDir, v))
+		removed = append(removed, v)
 	}
 	return kept, removed
 }

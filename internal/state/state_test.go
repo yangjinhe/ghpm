@@ -1,6 +1,7 @@
 package state
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -194,6 +195,62 @@ func TestMigrateLegacyJSON(t *testing.T) {
 	defer s2.Close()
 	if st, err = s2.Load(); err != nil || st.Apps["tool"] == nil {
 		t.Fatalf("reopen: %v %+v", err, st)
+	}
+}
+
+func TestSchemaMigrationAddsMenuPath(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+	// Build a schema-1 database (without menu_path) the way v0.5.1 left it.
+	db, err := sql.Open(driverName, dsn(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+		`CREATE TABLE apps (
+			id TEXT PRIMARY KEY, repo TEXT NOT NULL DEFAULT '', channel TEXT NOT NULL DEFAULT '',
+			tag TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', asset TEXT NOT NULL DEFAULT '',
+			asset_url TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL DEFAULT '',
+			install_type TEXT NOT NULL DEFAULT '', bin_path TEXT NOT NULL DEFAULT '',
+			bin_rel TEXT NOT NULL DEFAULT '', link_path TEXT NOT NULL DEFAULT '',
+			versions TEXT NOT NULL DEFAULT '[]', pinned INTEGER NOT NULL DEFAULT 0,
+			installed_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',
+			latest_version TEXT NOT NULL DEFAULT '', latest_tag TEXT NOT NULL DEFAULT '',
+			last_checked TEXT NOT NULL DEFAULT '', check_error TEXT NOT NULL DEFAULT ''
+		)`,
+		`INSERT INTO meta(key,value) VALUES('schema','1')`,
+		`INSERT INTO apps(id,repo,version,link_path) VALUES('tool','acme/tool','1.0.0','/bin/tool')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open old schema: %v", err)
+	}
+	defer s.Close()
+	st, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := st.Apps["tool"]
+	if rec == nil || rec.Version != "1.0.0" || rec.LinkPath != "/bin/tool" {
+		t.Fatalf("migrated record = %+v", rec)
+	}
+	if rec.MenuPath != "" {
+		t.Errorf("new column should default empty, got %q", rec.MenuPath)
+	}
+	rec.MenuPath = "/home/u/.local/share/applications/ghpm-tool.desktop"
+	if err := s.Set(rec); err != nil {
+		t.Fatalf("set menu path: %v", err)
+	}
+	st, _ = s.Load()
+	if got := st.Apps["tool"].MenuPath; got != rec.MenuPath {
+		t.Errorf("menu path = %q, want %q", got, rec.MenuPath)
 	}
 }
 

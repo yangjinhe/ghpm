@@ -21,6 +21,7 @@ import (
 	"ghpm/internal/download"
 	"ghpm/internal/gh"
 	"ghpm/internal/installer"
+	"ghpm/internal/menu"
 	"ghpm/internal/platform"
 	"ghpm/internal/resolver"
 	"ghpm/internal/signature"
@@ -43,6 +44,7 @@ type Service struct {
 	DataDir  string
 	BinDir   string
 	AppsDir  string
+	MenuDir  string
 	CacheDir string
 	GH       *gh.Client
 	Fetcher  *download.Fetcher
@@ -74,9 +76,14 @@ func New(opts Options) (*Service, error) {
 	if appsDir == "" {
 		appsDir = paths.AppsDir
 	}
+	menuDir := cfg.Defaults.MenuDir
+	if menuDir == "" {
+		menuDir = paths.MenuDir
+	}
 	paths.DataDir = dataDir
 	paths.BinDir = binDir
 	paths.AppsDir = appsDir
+	paths.MenuDir = menuDir
 	paths.StateFile = filepath.Join(dataDir, "state.db")
 
 	proxy := cfg.Defaults.Proxy
@@ -107,7 +114,7 @@ func New(opts Options) (*Service, error) {
 	}
 	return &Service{
 		Cfg: cfg, Paths: paths, DataDir: dataDir, BinDir: binDir, AppsDir: appsDir,
-		CacheDir: paths.CacheDir, GH: ghClient, Fetcher: fetcher, Store: store,
+		MenuDir: menuDir, CacheDir: paths.CacheDir, GH: ghClient, Fetcher: fetcher, Store: store,
 	}, nil
 }
 
@@ -410,26 +417,28 @@ func (s *Service) InstallOne(ctx context.Context, id string, opts InstallOptions
 	assetURL, assetHeaders := s.GH.DownloadSource(asset)
 	opts.Progress.emit(Event{Kind: "install", ID: id, Message: fmt.Sprintf("installing %s %s", app.Repo, tag)})
 	ir, err := installer.Install(ctx, s.Fetcher, installer.Request{
-		App:           *app,
-		Platform:      target,
-		Tag:           tag,
-		Version:       ver,
-		AssetName:     asset.Name,
-		AssetURL:      assetURL,
-		Headers:       assetHeaders,
-		SHA256:        sha,
-		DataDir:       s.DataDir,
-		BinDir:        s.BinDir,
-		AppsDir:       s.AppsDir,
-		CacheDir:      s.CacheDir,
-		ReservedLinks: reserved,
-		Proxy:         s.proxy(),
-		Prefix:        s.Cfg.Defaults.GitHub.DownloadPrefix,
-		UserAgent:     "ghpm/" + version.String(),
-		Verify:        verify,
-		PruneKeep:     s.Cfg.Defaults.PruneKeep,
-		Force:         opts.Force,
-		Progress:      func(dp download.Progress) { opts.Progress.emit(Event{Kind: "download", ID: id, Download: dp}) },
+		App:              *app,
+		Platform:         target,
+		Tag:              tag,
+		Version:          ver,
+		AssetName:        asset.Name,
+		AssetURL:         assetURL,
+		Headers:          assetHeaders,
+		SHA256:           sha,
+		DataDir:          s.DataDir,
+		BinDir:           s.BinDir,
+		AppsDir:          s.AppsDir,
+		MenuDir:          s.MenuDir,
+		PreviousMenuPath: prevMenuPath(prev),
+		CacheDir:         s.CacheDir,
+		ReservedLinks:    reserved,
+		Proxy:            s.proxy(),
+		Prefix:           s.Cfg.Defaults.GitHub.DownloadPrefix,
+		UserAgent:        "ghpm/" + version.String(),
+		Verify:           verify,
+		PruneKeep:        s.Cfg.Defaults.PruneKeep,
+		Force:            opts.Force,
+		Progress:         func(dp download.Progress) { opts.Progress.emit(Event{Kind: "download", ID: id, Download: dp}) },
 	})
 	if err != nil {
 		res.Err = err
@@ -451,6 +460,7 @@ func (s *Service) InstallOne(ctx context.Context, id string, opts InstallOptions
 		BinPath:       ir.BinPath,
 		BinRel:        ir.BinRel,
 		LinkPath:      ir.LinkPath,
+		MenuPath:      ir.MenuPath,
 		Versions:      ir.Versions,
 		InstalledAt:   time.Now().UTC(),
 		UpdatedAt:     time.Now().UTC(),
@@ -477,6 +487,14 @@ func (s *Service) InstallOne(ctx context.Context, id string, opts InstallOptions
 }
 
 func (s *Service) proxy() string { return s.Cfg.Defaults.Proxy }
+
+// prevMenuPath returns the launcher path recorded for an earlier install.
+func prevMenuPath(rec *state.AppState) string {
+	if rec == nil {
+		return ""
+	}
+	return rec.MenuPath
+}
 
 // checksumInfo is what checksumFor learned about an asset.
 type checksumInfo struct {
@@ -1002,6 +1020,14 @@ func (s *Service) Rollback(id, toVersion string) (InstallResult, error) {
 	if _, err := installer.StripQuarantine(versionDir); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("could not clear macOS quarantine attribute: %v", err))
 	}
+	if rec.MenuPath != "" {
+		if newPath, warnings, err := refreshMenuEntry(app, rec, versionDir, binAbs); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("could not update menu entry: %v", err))
+		} else {
+			res.Warnings = append(res.Warnings, warnings...)
+			rec.MenuPath = newPath
+		}
+	}
 	prev := rec.Version
 	rec.Version = target
 	rec.BinPath = binAbs
@@ -1015,6 +1041,47 @@ func (s *Service) Rollback(id, toVersion string) (InstallResult, error) {
 	res.Version = target
 	res.Link = rec.LinkPath
 	return res, nil
+}
+
+// refreshMenuEntry rewrites the existing launcher so it points at the version
+// switched to by rollback. Linux launchers use the stable symlink, but
+// Windows shortcuts target the versioned exe and need their target and working
+// directory updated.
+func refreshMenuEntry(app *config.App, rec *state.AppState, versionDir, binAbs string) (string, []string, error) {
+	osName := ""
+	switch strings.ToLower(filepath.Ext(rec.MenuPath)) {
+	case ".desktop":
+		osName = "linux"
+	case ".lnk":
+		osName = "windows"
+	default:
+		return rec.MenuPath, nil, nil
+	}
+	name := menu.DisplayName(app.Repo, app.ID, app.Install.MenuName)
+	entry := menu.Entry{
+		ID: app.ID, Name: name, Comment: app.Description, Categories: "Utility;",
+	}
+	if osName == "windows" {
+		entry.Exec = binAbs
+		entry.WorkDir = versionDir
+		entry.Icon = binAbs
+	} else {
+		entry.Exec = rec.LinkPath
+		if app.Install.MenuName == "" {
+			if desktopName, ok := menu.DesktopInfo(versionDir); ok && desktopName != "" {
+				entry.Name = desktopName
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	path, warnings, err := menu.Create(ctx, menu.Options{
+		OS: osName, Dir: filepath.Dir(rec.MenuPath), OldPath: rec.MenuPath,
+	}, entry)
+	if err != nil {
+		return "", warnings, err
+	}
+	return path, warnings, nil
 }
 
 // sortVersions orders version directory names with semver rules, falling back
@@ -1058,6 +1125,12 @@ func (s *Service) Remove(id string, purge bool) ([]string, error) {
 	rec := st.Apps[id]
 	if app == nil && rec == nil {
 		return nil, fmt.Errorf("unknown app %q", id)
+	}
+	if rec != nil && rec.MenuPath != "" {
+		if err := menu.Remove(rec.MenuPath); err != nil {
+			return removed, fmt.Errorf("remove menu entry: %w", err)
+		}
+		removed = append(removed, rec.MenuPath)
 	}
 	appDir := filepath.Join(s.DataDir, "apps", id)
 	if rec != nil && rec.LinkPath != "" {
@@ -1104,32 +1177,54 @@ func (s *Service) Remove(id string, purge bool) ([]string, error) {
 	return removed, nil
 }
 
-// Prune removes old versions for the given ids (all when empty).
+// Prune removes old version directories for the given ids (all when empty).
+// keep counts version directories to keep, including the installed one: 0
+// leaves only the current version, and a negative value means "use the
+// configured default". With no ids it also sweeps leftover directories of apps
+// that were removed from both the config and the state store.
 func (s *Service) Prune(ids []string, keep int) (map[string][]string, error) {
 	st, err := s.Store.Load()
 	if err != nil {
 		return nil, err
 	}
-	if keep <= 0 {
+	if keep < 0 {
 		keep = s.Cfg.Defaults.PruneKeep
 	}
-	if keep <= 0 {
-		keep = 3
+	if keep < 0 {
+		// prune_keep: -1 means the user never wants automatic or manual
+		// cleanup; report nothing instead of silently keeping everything.
+		return map[string][]string{}, nil
+	}
+	if keep == 0 {
+		keep = 1
 	}
 	targets := ids
 	if len(targets) == 0 {
-		targets = s.ConfiguredIDs()
+		targets = s.pruneTargets(st)
 	}
 	removed := map[string][]string{}
 	for _, id := range targets {
 		rec := st.Apps[id]
-		current := ""
-		if rec != nil {
-			current = rec.Version
-		}
+		app := s.Cfg.AppByID(id)
 		appDir := filepath.Join(s.DataDir, "apps", id)
 		if _, err := os.Stat(appDir); err != nil {
 			continue
+		}
+		// Neither configured nor recorded: every version under apps/<id> is
+		// unreferenced leftover, so drop the whole directory.
+		if rec == nil && app == nil {
+			gone := listVersionNames(appDir)
+			if err := os.RemoveAll(appDir); err != nil {
+				return removed, err
+			}
+			if len(gone) > 0 {
+				removed[id] = gone
+			}
+			continue
+		}
+		current := ""
+		if rec != nil {
+			current = rec.Version
 		}
 		kept, gone := installer.PruneVersions(appDir, keep, current)
 		if len(gone) > 0 {
@@ -1143,6 +1238,53 @@ func (s *Service) Prune(ids []string, keep int) (map[string][]string, error) {
 		}
 	}
 	return removed, nil
+}
+
+// pruneTargets lists every app id known from config, state or the apps
+// directory, so a bare "ghpm prune" also reaches unmanaged leftovers.
+func (s *Service) pruneTargets(st *state.State) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(id string) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, id := range s.ConfiguredIDs() {
+		add(id)
+	}
+	stateIDs := make([]string, 0, len(st.Apps))
+	for id := range st.Apps {
+		stateIDs = append(stateIDs, id)
+	}
+	sort.Strings(stateIDs)
+	for _, id := range stateIDs {
+		add(id)
+	}
+	entries, _ := os.ReadDir(filepath.Join(s.DataDir, "apps"))
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			add(e.Name())
+		}
+	}
+	return out
+}
+
+// listVersionNames returns the visible version directory names, oldest first.
+func listVersionNames(appDir string) []string {
+	entries, err := os.ReadDir(appDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			out = append(out, e.Name())
+		}
+	}
+	sortVersions(out)
+	return out
 }
 
 // AppView is the merged config + state view used by list and the TUI.
@@ -1233,6 +1375,7 @@ type Doctor struct {
 	DataDir    string
 	BinDir     string
 	AppsDir    string
+	MenuDir    string
 	CacheDir   string
 	TokenSet   bool
 	BinOnPath  bool
@@ -1248,7 +1391,7 @@ func (s *Service) Diagnostics() Doctor {
 	d := Doctor{
 		Version: version.String(), OS: platform.Current().OS, Arch: platform.Current().Arch,
 		ConfigPath: s.Cfg.Path, DataDir: s.DataDir, BinDir: s.BinDir,
-		AppsDir: s.AppsDir, CacheDir: s.CacheDir,
+		AppsDir: s.AppsDir, MenuDir: s.MenuDir, CacheDir: s.CacheDir,
 		TokenSet: s.GH.HasToken(), BinOnPath: s.Cfg.CheckBinDir(), RateLimit: s.GH.RateLimit(),
 		Apps: len(s.Cfg.Apps),
 	}
@@ -1319,6 +1462,15 @@ func (s *Service) linkIssues(st *state.State) []string {
 		}
 		if _, err := os.Stat(target); err != nil {
 			issues = append(issues, fmt.Sprintf("%s: link %s is dangling; run `ghpm install %s`", id, rec.LinkPath, id))
+		}
+	}
+	for _, id := range ids {
+		rec := st.Apps[id]
+		if rec == nil || rec.MenuPath == "" {
+			continue
+		}
+		if _, err := os.Stat(rec.MenuPath); err != nil {
+			issues = append(issues, fmt.Sprintf("%s: menu entry %s is missing; run `ghpm install %s`", id, rec.MenuPath, id))
 		}
 	}
 	return issues

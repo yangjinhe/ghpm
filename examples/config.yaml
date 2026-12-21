@@ -9,7 +9,8 @@ defaults:
   verify: if-available
   prefer: gnu
   concurrency: 4
-  prune_keep: 3
+  # 升级后保留的版本数（含当前版本）：0 只保留当前版本（默认），N 保留最近 N 个，-1 全部保留
+  prune_keep: 0
   # proxy: http://127.0.0.1:7890
   github:
     token_env: GITHUB_TOKEN
@@ -54,6 +55,21 @@ apps:
     #   type: gpg
     #   key: ~/.config/ghpm/keys/burntsushi.asc   # 公钥文件、内联公钥或指纹
     #   mode: required                            # if-available | required | skip
+
+  # Linux AppImage / Windows portable zip：自动生成应用菜单项
+  - id: flclash
+    repo: concord-net/FlClash
+    match:
+      linux/amd64: "FlClash-{version}-linux-amd64.AppImage"
+      linux/arm64: "FlClash-{version}-linux-arm64.AppImage"
+      windows/amd64: "FlClash-{version}-windows-amd64-portable.zip"
+      windows/arm64: "FlClash-{version}-windows-arm64-portable.zip"
+      darwin/amd64: "FlClash-{version}-macos-amd64.dmg"
+      darwin/arm64: "FlClash-{version}-macos-arm64.dmg"
+    install:
+      # 不写 type 时按资产后缀自动判断（AppImage / zip / dmg / deb），便于同一份配置跨平台
+      # menu: auto        # auto | always | never（Windows/Linux 应用菜单项）
+      # menu_name: FlClash
 
   # 同一仓库多个产品（如 bitwarden/clients）：tag_prefix 限定只看某个产品线的 release
   - id: bitwarden

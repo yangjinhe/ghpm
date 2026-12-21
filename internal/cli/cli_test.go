@@ -121,6 +121,8 @@ func newCLIEnv(t *testing.T) (*cliGitHub, string, func()) {
 	cfg.Path = cfgPath
 	cfg.Source = paths
 	cfg.Defaults.Verify = "skip"
+	// Keep one older version so the workflow test can exercise rollback.
+	cfg.Defaults.PruneKeep = 2
 	cfg.Defaults.GitHub.APIBase = srv.URL
 	cfg.Apps = []config.App{{
 		ID: "tool", Repo: "acme/tool", Channel: "latest",
@@ -241,6 +243,38 @@ func TestCLIWorkflow(t *testing.T) {
 	}
 	if _, err := os.Lstat(bin); !os.IsNotExist(err) {
 		t.Errorf("symlink still present: %v", err)
+	}
+}
+
+func TestCLIPrune(t *testing.T) {
+	gh, cfg, closer := newCLIEnv(t)
+	defer closer()
+	if out, err := runCLI(t, "-c", cfg, "install", "tool"); err != nil {
+		t.Fatalf("install: %v %s", err, out)
+	}
+	gh.setVersion("v1.1.0", "1.1.0", "v2")
+	if out, err := runCLI(t, "-c", cfg, "update", "--yes"); err != nil {
+		t.Fatalf("update: %v %s", err, out)
+	}
+	appDir := filepath.Join(os.Getenv("HOME"), ".local", "share", "ghpm", "apps", "tool")
+	if _, err := os.Stat(filepath.Join(appDir, "1.0.0")); err != nil {
+		t.Fatalf("prune_keep=2 should keep the previous version: %v", err)
+	}
+
+	// The "clean" alias prunes a single app; --keep 0 keeps only the current
+	// version.
+	out, err := runCLI(t, "-c", cfg, "clean", "tool", "--keep", "0", "--yes")
+	if err != nil {
+		t.Fatalf("clean: %v %s", err, out)
+	}
+	if !strings.Contains(out, "1.0.0") {
+		t.Errorf("prune output does not mention the removed version: %s", out)
+	}
+	if _, err := os.Stat(filepath.Join(appDir, "1.0.0")); !os.IsNotExist(err) {
+		t.Errorf("old version still present: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(appDir, "1.1.0")); err != nil {
+		t.Errorf("current version removed: %v", err)
 	}
 }
 

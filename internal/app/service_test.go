@@ -208,14 +208,18 @@ func testConfig(t *testing.T, apiBase string, apps ...config.App) (config.Paths,
 	paths.ConfigDir = filepath.Join(dir, "config")
 	paths.DataDir = filepath.Join(dir, "data")
 	paths.BinDir = filepath.Join(dir, "bin")
+	paths.MenuDir = filepath.Join(dir, "menu")
 
 	cfg := config.DefaultsConfig(paths)
 	cfg.Path = paths.ConfigFile
 	cfg.Source = paths
 	cfg.Defaults.DataDir = paths.DataDir
 	cfg.Defaults.BinDir = paths.BinDir
+	cfg.Defaults.MenuDir = paths.MenuDir
 	cfg.Defaults.GitHub.APIBase = apiBase
 	cfg.Defaults.Concurrency = 2
+	// Most tests install twice and roll back, which needs one older version.
+	cfg.Defaults.PruneKeep = 2
 	cfg.Apps = apps
 	if err := cfg.Save(); err != nil {
 		t.Fatal(err)
@@ -829,6 +833,186 @@ func TestInstallAppBundleAndRemove(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(paths.DataDir, "apps", "motty")); !os.IsNotExist(err) {
 		t.Errorf("app version dir still present: %v", err)
+	}
+}
+
+func TestInstallMenuEntryLifecycle(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux desktop entries are only written on Linux hosts")
+	}
+	var mu sync.Mutex
+	version := "1.0.0"
+	var base string
+	assetName := func(v string) string {
+		return fmt.Sprintf("FlClash-%s-linux-%s.AppImage", v, runtime.GOARCH)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/concord-net/FlClash/releases/latest":
+			mu.Lock()
+			v := version
+			mu.Unlock()
+			name := assetName(v)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v" + v, "name": "v" + v, "draft": false, "prerelease": false,
+				"assets": []map[string]any{{
+					"id": 1, "name": name, "size": 8,
+					"browser_download_url": base + "/download/" + name,
+					"url":                  base + "/assets/" + name,
+				}},
+			})
+		case strings.HasPrefix(r.URL.Path, "/download/"):
+			mu.Lock()
+			v := version
+			mu.Unlock()
+			_, _ = w.Write([]byte("appimage-" + v))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	base = srv.URL
+
+	app := config.App{
+		ID: "flclash", Repo: "concord-net/FlClash", Channel: "latest",
+		Match: config.Match{Platforms: map[string]string{
+			hostKey(): "FlClash-{version}-linux-" + runtime.GOARCH + ".AppImage",
+		}},
+		Install: config.Install{Type: "appimage"},
+	}
+	paths, cfg := testConfig(t, base, app)
+	svc, err := New(Options{ConfigPath: paths.ConfigFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	res := svc.InstallOne(ctx, "flclash", InstallOptions{})
+	if res.Err != nil {
+		t.Fatalf("install: %v", res.Err)
+	}
+	wantMenu := filepath.Join(cfg.Defaults.MenuDir, "ghpm-flclash.desktop")
+	st, _ := svc.Store.Load()
+	if rec := st.Apps["flclash"]; rec == nil || rec.MenuPath != wantMenu {
+		t.Fatalf("state menu path = %+v, want %q", rec, wantMenu)
+	}
+	data, err := os.ReadFile(wantMenu)
+	if err != nil {
+		t.Fatalf("read menu entry: %v", err)
+	}
+	if !strings.Contains(string(data), "Name=FlClash") ||
+		!strings.Contains(string(data), `Exec="`+res.Link+`"`) {
+		t.Errorf("menu entry content:\n%s", data)
+	}
+
+	// Upgrade and rollback keep the same launcher working through the stable
+	// symlink.
+	mu.Lock()
+	version = "1.1.0"
+	mu.Unlock()
+	up := svc.InstallOne(ctx, "flclash", InstallOptions{})
+	if up.Err != nil {
+		t.Fatalf("upgrade: %v", up.Err)
+	}
+	if _, err := os.Stat(wantMenu); err != nil {
+		t.Fatalf("menu entry vanished on upgrade: %v", err)
+	}
+	rb, err := svc.Rollback("flclash", "")
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if rb.Version != "1.0.0" {
+		t.Errorf("rollback version = %q", rb.Version)
+	}
+	if _, err := os.Stat(wantMenu); err != nil {
+		t.Errorf("menu entry vanished on rollback: %v", err)
+	}
+
+	removed, err := svc.Remove("flclash", false)
+	if err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := os.Stat(wantMenu); !os.IsNotExist(err) {
+		t.Errorf("menu entry still present after remove: %v", err)
+	}
+	found := false
+	for _, p := range removed {
+		if p == wantMenu {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("removed list %v does not include %q", removed, wantMenu)
+	}
+}
+
+func TestPruneOldVersions(t *testing.T) {
+	paths, _ := testConfig(t, "http://127.0.0.1:1",
+		config.App{ID: "tool", Repo: "acme/tool"},
+		config.App{ID: "other", Repo: "acme/other"})
+	svc, err := New(Options{ConfigPath: paths.ConfigFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(id string, versions ...string) {
+		t.Helper()
+		for _, v := range versions {
+			if err := os.MkdirAll(filepath.Join(paths.DataDir, "apps", id, v), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mk("tool", "1.0.0", "1.1.0", "2.0.0")
+	mk("other", "1.0.0")
+	mk("orphan", "0.1.0", "0.2.0")
+	for _, rec := range []*state.AppState{
+		{ID: "tool", Repo: "acme/tool", Version: "2.0.0", Versions: []string{"1.0.0", "1.1.0", "2.0.0"}},
+		{ID: "other", Repo: "acme/other", Version: "1.0.0", Versions: []string{"1.0.0"}},
+	} {
+		if err := svc.Store.Set(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No ids and the default keep=0: old versions and leftovers of apps that
+	// are neither configured nor recorded are removed.
+	removed, err := svc.Prune(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := removed["tool"]; len(got) != 2 || got[0] != "1.0.0" || got[1] != "1.1.0" {
+		t.Errorf("tool removed = %v", got)
+	}
+	if _, ok := removed["other"]; ok {
+		t.Errorf("other should keep its only version: %v", removed["other"])
+	}
+	if got := removed["orphan"]; len(got) != 2 {
+		t.Errorf("orphan removed = %v", got)
+	}
+	if _, err := os.Stat(filepath.Join(paths.DataDir, "apps", "orphan")); !os.IsNotExist(err) {
+		t.Errorf("orphan directory still present: %v", err)
+	}
+	st, err := svc.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Apps["tool"].Versions; len(got) != 1 || got[0] != "2.0.0" {
+		t.Errorf("state versions = %v", got)
+	}
+
+	// An explicit id limits the cleanup; the current version always survives
+	// even when a newer directory exists (after a rollback).
+	mk("tool", "2.1.0", "2.2.0")
+	removed, err = svc.Prune([]string{"tool"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := removed["tool"]; len(got) != 1 || got[0] != "2.1.0" {
+		t.Errorf("targeted removed = %v", got)
+	}
+	for _, v := range []string{"2.0.0", "2.2.0"} {
+		if _, err := os.Stat(filepath.Join(paths.DataDir, "apps", "tool", v)); err != nil {
+			t.Errorf("version %s missing: %v", v, err)
+		}
 	}
 }
 

@@ -220,6 +220,19 @@ func TestAppsDirDefaults(t *testing.T) {
 	if linux.AppsDir != "" {
 		t.Errorf("linux apps dir = %q, want empty", linux.AppsDir)
 	}
+	wantLinuxMenu := filepath.Join("/home/alice", ".local", "share", "applications")
+	if linux.MenuDir != wantLinuxMenu {
+		t.Errorf("linux menu dir = %q, want %q", linux.MenuDir, wantLinuxMenu)
+	}
+	if darwin.MenuDir != "" {
+		t.Errorf("darwin menu dir = %q, want empty", darwin.MenuDir)
+	}
+	win := defaultPaths("windows", "/Users/alice", emptyEnv)
+	wantWinMenu := filepath.Join("/Users/alice", "AppData", "Roaming",
+		"Microsoft", "Windows", "Start Menu", "Programs")
+	if win.MenuDir != wantWinMenu {
+		t.Errorf("windows menu dir = %q, want %q", win.MenuDir, wantWinMenu)
+	}
 	override := defaultPaths("darwin", "/Users/alice", func(k string) string {
 		if k == "GHPM_APPS_DIR" {
 			return "/Volumes/External/Applications"
@@ -233,6 +246,51 @@ func TestAppsDirDefaults(t *testing.T) {
 	cfg := DefaultsConfig(darwin)
 	if cfg.Defaults.AppsDir != "/Applications" {
 		t.Errorf("defaults config apps dir = %q", cfg.Defaults.AppsDir)
+	}
+	menuOverride := defaultPaths("linux", "/home/alice", func(k string) string {
+		if k == "GHPM_MENU_DIR" {
+			return "/tmp/custom-applications"
+		}
+		return ""
+	})
+	if menuOverride.MenuDir != "/tmp/custom-applications" {
+		t.Errorf("GHPM_MENU_DIR override = %q", menuOverride.MenuDir)
+	}
+	if cfg := DefaultsConfig(linux); cfg.Defaults.MenuDir != wantLinuxMenu {
+		t.Errorf("defaults config menu dir = %q", cfg.Defaults.MenuDir)
+	}
+}
+
+func TestValidateInstallMenu(t *testing.T) {
+	cfg := DefaultsConfig(DefaultPaths())
+	cfg.Apps = []App{{ID: "ok", Repo: "a/b", Install: Install{Menu: "always"}}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid menu mode rejected: %v", err)
+	}
+	cfg.Apps = []App{{ID: "bad", Repo: "a/b", Install: Install{Menu: "sometimes"}}}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "install.menu") {
+		t.Fatalf("want install.menu error, got %v", err)
+	}
+}
+
+func TestPruneKeepDefaults(t *testing.T) {
+	// Zero means "keep only the current version"; it must survive applyDefaults
+	// instead of being replaced by an implicit retention count.
+	cfg := DefaultsConfig(DefaultPaths())
+	if cfg.Defaults.PruneKeep != 0 {
+		t.Errorf("default prune_keep = %d, want 0", cfg.Defaults.PruneKeep)
+	}
+	applyDefaults(cfg)
+	if cfg.Defaults.PruneKeep != 0 {
+		t.Errorf("applyDefaults prune_keep = %d, want 0", cfg.Defaults.PruneKeep)
+	}
+	cfg.Defaults.PruneKeep = -1
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("-1 (keep everything) rejected: %v", err)
+	}
+	cfg.Defaults.PruneKeep = -2
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "prune_keep") {
+		t.Errorf("want prune_keep error, got %v", err)
 	}
 }
 

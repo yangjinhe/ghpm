@@ -34,11 +34,17 @@ Linux 上配置与状态在 `~/.config`、`~/.local`；macOS 上遵循系统惯�
   `tag_prefix`（或 `ghpm add --tag-prefix`）只跟踪某一产品线；tag 里的版本
   号（如 `desktop-v2026.11.2` → `2026.11.2`）会被正确提取并用于
   `{version}` 模板和版本比较。`ghpm add` 也会自动记住带产品前缀的 tag。
+- **Linux / Windows 应用菜单项**：Linux 为 GUI 应用写入 freedesktop
+  `.desktop`（默认 `~/.local/share/applications`），Windows 在开始菜单创建
+  `.lnk`；AppImage、带 `.desktop` 的归档和 Windows GUI 子系统 exe 自动启用，
+  升级/回滚同步更新，`remove` 时删除。也可用 `install.menu` 强制开启或关闭。
 - **校验**：优先使用 GitHub API 的 `digest`，其次自动下载
   `checksums.txt` / `SHA256SUMS` / `*.sha256` 并核对 SHA-256。
 - **原子安装与升级**：下载到 `.part` 断点续传 → 解包到临时目录 → 原子
   rename → 原子切换软链。升级失败不会破坏旧版本。
-- **版本保留与回滚**：默认保留 3 个版本，`ghpm rollback` 一条命令切回。
+- **版本保留与回滚**：默认只保留当前版本，升级后自动删掉旧目录；`prune_keep`
+  可保留最近 N 个版本（含当前版本），`-1` 表示全部保留。`ghpm prune [id...]`
+  可指定应用或一键清理全部，`ghpm rollback` 切回已保留的旧版本。
 - **更新检查**：ETag 条件请求（304 不计配额）、元数据缓存、并发检查、
   限流感知；有 token 时自动改用 GraphQL 批量查询（50 个仓库/请求），
   大幅降低配额消耗；支持固定版本（pin）。
@@ -99,6 +105,9 @@ tar -xzf "ghpm_<version>_darwin_arm64.tar.gz" && "./ghpm_<version>_darwin_arm64/
   --asset bw-bit-linux-2026.11.2.zip
 ./ghpm assets bitwarden/clients --tag-prefix desktop-v   # 查看某产品线的资产打分
 
+# GUI 应用（AppImage / Windows portable zip）会自动生成应用菜单 / 开始菜单项
+./ghpm add concord-net/FlClash --install
+
 # 查看状态 / 检查更新 / 升级
 ./ghpm list
 ./ghpm check
@@ -144,6 +153,59 @@ tar -xzf "ghpm_<version>_darwin_arm64.tar.gz" && "./ghpm_<version>_darwin_arm64/
   系统拒绝。
 - 自动检查更新可用 launchd，模板见下文。
 
+### Linux / Windows 应用菜单
+
+- **Linux**：在 `$XDG_DATA_HOME/applications/ghpm-<id>.desktop`（默认
+  `~/.local/share/applications`）写入 freedesktop 桌面项，`Exec` 指向
+  `~/.local/bin` 里的稳定软链，升级/回滚无需改动。`appimage` 默认创建；
+  `archive` 内带 `[Desktop Entry]` 的 `.desktop` 文件时也会创建并沿用其
+  `Name=`。
+- **Windows**：在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs` 创建
+  `<名称>.lnk`。自动识别 PE 的 GUI 子系统（`archive`/`binary` 里的
+  `*.exe`），CLI 程序不会生成菜单项；快捷方式目标指向当前版本的 exe，
+  工作目录设为版本目录，升级和回滚时会重写。
+- 菜单目录可用 `defaults.menu_dir` 或 `GHPM_MENU_DIR` 覆盖；默认名称取仓库名
+  （如 `concord-net/FlClash` → `FlClash`）。`install.menu` 支持
+  `auto`（默认）/ `always` / `never`，`install.menu_name` 可覆盖显示名称：
+
+```yaml
+apps:
+  - id: flclash
+    repo: concord-net/FlClash
+    match:
+      linux/amd64: "FlClash-{version}-linux-amd64.AppImage"
+      windows/amd64: "FlClash-{version}-windows-amd64-portable.zip"
+    install:
+      # 不写 type 时按资产后缀自动判断（AppImage / zip / dmg / deb）
+      menu: auto          # auto | always | never
+      menu_name: FlClash  # 菜单里显示的名字
+```
+
+`ghpm remove` 会同时删除菜单项；`ghpm doctor` 会提示丢失的桌面项。
+
+### 版本保留与清理
+
+`defaults.prune_keep` 控制升级后保留多少个版本目录（**含当前版本**）：
+
+- `0`（默认）：只保留当前版本，升级成功即删除旧目录。
+- `N`：保留最近 N 个版本，另加当前版本（回滚后当前版本较旧也不会被删）。
+- `-1`：不自动清理，全部保留。
+
+需要回滚时请保留至少 2 个版本；默认配置下旧版本会被立即清理，`ghpm rollback`
+会提示没有可用的旧版本。
+
+手动清理：
+
+```bash
+ghpm prune                 # 一键清理所有应用（别名 ghpm clean）
+ghpm prune flclash         # 只清理指定应用
+ghpm prune flclash lazygit --keep 2   # 临时覆盖保留数量
+ghpm prune --keep -1       # 保留全部版本（不清理）
+```
+
+不带 id 时还会顺带删除既不在配置、也不在 `state.db` 里的残留版本目录；
+`--keep` 不写时使用 `prune_keep`。命令会先确认，脚本里加 `--yes`。
+
 ### 私有仓库与自举
 
 设置 `GITHUB_TOKEN` 后，API 查询和 release 资产下载都会携带鉴权，可以直接
@@ -170,7 +232,7 @@ ghpm update --yes   # 自更新到最新 release
 | `ghpm rollback <id> [version]` | 切换到已安装的旧版本 |
 | `ghpm pin <id> [version] [--unpin]` | 固定版本/取消固定（固定后跳过更新） |
 | `ghpm remove <id...> [--purge]` | 删除文件与软链；`--purge` 同时删配置 |
-| `ghpm prune [id...] [--keep N]` | 清理旧版本目录 |
+| `ghpm prune [id...] [--keep N]` | 清理旧版本目录；不写 id 清理全部（别名 `clean`） |
 | `ghpm assets <repo>` | 列出 release 资产及匹配打分（支持 `--tag-prefix`），便于排查 |
 | `ghpm doctor` | 路径、权限、token、限流诊断 |
 | `ghpm config [--path]` | 查看配置文件 |
@@ -233,12 +295,12 @@ make gui        # 需要 Go 1.27.3+，go.mod 会自动选择工具链
 回滚、详情、卸载（可选删除配置）、实时进度面板、原生菜单、桌面通知和
 单实例。Linux 上使用 OpenGL/CPU 绘制，不依赖 WebKitGTK。
 
-GUI 使用独立的 release 通道：tag 形如 `v0.5.1-gui`，发布时标记
+GUI 使用独立的 release 通道：tag 形如 `v0.6.0-gui`，发布时标记
 `make_latest=false`，所以不会占用 CLI 的 `latest`，也不会和 CLI 资产混在
 同一个 release 里。安装：
 
 ```bash
-ghpm add yangjinhe/ghpm --channel tag:v0.5.1-gui --id ghpm-gui --install
+ghpm add yangjinhe/ghpm --channel tag:v0.6.0-gui --id ghpm-gui --install
 ```
 
 macOS 发布 universal dmg（安装为 `/Applications/ghpm-gui.app`），Linux 发布
@@ -258,10 +320,11 @@ defaults:
   bin_dir: ~/.local/bin            # 软链目录（两个平台一致）
   data_dir: ~/.local/share/ghpm    # 版本与状态（macOS 默认 ~/Library/Application Support/ghpm）
   apps_dir: ""                     # macOS .app 软链目录，默认 /Applications
+  menu_dir: ""                     # Linux applications / Windows 开始菜单目录
   verify: if-available             # required | if-available | skip
   prefer: gnu                      # Linux 上 gnu / musl 偏好
   concurrency: 4                   # 并发下载/检查
-  prune_keep: 3                    # 每个应用保留的版本数
+  prune_keep: 0                    # 每个应用保留的版本数（含当前版本）；0 只留当前，-1 全留
   proxy: ""                        # http://127.0.0.1:7890 或 socks5://...
   github:
     token_env: GITHUB_TOKEN        # 建议设置，未认证仅 60 次/小时
@@ -374,17 +437,17 @@ signature:
 
 | type | 行为 |
 |---|---|
-| `archive` | 解压 tar.gz / tar.xz / tar.zst / zip，按 `bin` 找可执行文件；`strip_components` 可调。归档里只有 `.app` 时自动按应用包安装 |
-| `binary` | 裸二进制；软链名默认使用 app 的 `id` |
+| `archive` | 解压 tar.gz / tar.xz / tar.zst / zip，按 `bin` 找可执行文件；`strip_components` 可调。归档里只有 `.app` 时自动按应用包安装；Linux 归档带 `.desktop` 时自动生成菜单项 |
+| `binary` | 裸二进制；软链名默认使用 app 的 `id`；Windows GUI 程序自动生成开始菜单快捷方式 |
 | `app` | macOS：把 `.app` 安装到版本目录并软链到 `apps_dir`（默认 `/Applications`） |
 | `dmg` | macOS：只读挂载磁盘镜像，用 `ditto` 取出其中的 `.app` 后按应用包安装 |
-| `appimage` | 放入版本目录并加可执行权限 |
+| `appimage` | 放入版本目录并加可执行权限；Linux 上自动生成 `.desktop` 菜单项 |
 | `deb` / `rpm` | 调用 `apt/dnf/zypper/rpm`，可配 `sudo: never|prompt` |
 | `pkg` | macOS：调用 `installer -pkg ... -target /`，可配 `sudo` |
 | `script` | 执行安装脚本，默认禁用，需 `allow_scripts: true` |
 
 `install.link` 可覆盖软链名；`install.bin` 指定可执行文件；`install.args`
-传给包管理器。
+传给包管理器；`install.menu` / `install.menu_name` 控制应用菜单项（见上文）。
 
 ## 目录与状态
 
@@ -399,6 +462,8 @@ signature:
     ├── signatures/<id>/<ver>/...  # 清单的分离签名
     └── packages/                  # deb/rpm/pkg 缓存
 ~/.local/bin/<name> -> ../share/ghpm/apps/<id>/<ver>/<file>
+~/.local/share/applications/ghpm-<id>.desktop   # Linux 应用菜单项
+%APPDATA%\Microsoft\Windows\Start Menu\Programs\<Name>.lnk  # Windows 开始菜单
 /Applications/<Name>.app -> ~/Library/Application Support/ghpm/apps/<id>/<ver>/<Name>.app
 ```
 
@@ -475,11 +540,11 @@ ghpm completion bash > ~/.local/share/bash-completion/completions/ghpm
 
 - 不做依赖解析、源码编译、GitHub Actions artifacts 安装。
 - 签名只覆盖 checksum 清单；不验证 cosign/Sigstore 的无密钥签名。
-- 不自动配置 shell 补全/桌面文件；软链名默认取 app id，可用 `install.link` 调整。
+- 不自动配置 shell 补全；软链名默认取 app id，可用 `install.link` 调整；桌面/开始菜单项见“Linux / Windows 应用菜单”。
 - macOS：`.app` 以软链方式放入 `/Applications`（或配置的 `apps_dir`），不复制
   整个 bundle；`.dmg` 仅支持其中包含 `.app` 的镜像，镜像内仅有 `.pkg` 时仍
   需手工安装。ghpm 自身未做 Apple 代码签名/公证。
-- Windows 的安装路径与包类型未做专门适配（核心逻辑可复用）。
+- Windows 已支持用户目录安装与开始菜单快捷方式，但安装路径和系统包类型仍未做完整适配。
 - Web 界面面向本机单人使用，没有内置账号体系。
 - 原生桌面界面（`ghpm-gui`）仍是实验性质，通过独立的 `vX-gui` release
   分发；签名与公证流程待接入。

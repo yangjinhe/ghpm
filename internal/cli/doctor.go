@@ -26,6 +26,9 @@ func newDoctorCmd() *cobra.Command {
 			if d.AppsDir != "" {
 				fmt.Fprintf(out, "apps dir:   %s\n", d.AppsDir)
 			}
+			if d.MenuDir != "" {
+				fmt.Fprintf(out, "menu dir:   %s\n", d.MenuDir)
+			}
 			fmt.Fprintf(out, "cache dir:  %s\n", d.CacheDir)
 			fmt.Fprintf(out, "apps:       %d configured, %d installed\n", d.Apps, d.Installed)
 			fmt.Fprintf(out, "token:      %s\n", yesNo(d.TokenSet))

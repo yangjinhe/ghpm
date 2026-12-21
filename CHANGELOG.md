@@ -1,9 +1,30 @@
 # Changelog
 
-## 未发布
+## v0.6.0 (2026-12-21)
+
+### 变更
+
+- **版本保留默认改为不保留旧版本**：`defaults.prune_keep` 默认值从 3 改为 0，
+  升级成功后只保留当前版本，避免旧版本目录长期堆积；需要回滚时设为 `N`
+  保留最近 N 个版本（另加当前版本），或设为 `-1` 全部保留。清理逻辑现在
+  保留“最新 N 个 + 当前版本”，回滚到旧版本后不会误删较新的目录。
+- **旧版本清理**：`ghpm prune` 可指定 app id / `owner/repo` / URL，也可不带
+  参数一键清理全部（别名 `ghpm clean`）；不带 id 时还会删除既不在配置、也不在
+  `state.db` 里的残留版本目录。`--keep` 临时覆盖保留数量。
 
 ### 新增
 
+- **Linux / Windows 应用菜单项**：此前只有 macOS 会把 `.app` 放到
+  `/Applications`，Linux 的 AppImage/归档和 Windows 的 portable zip 安装后
+  在启动器里找不到入口。现在 Linux 写入 freedesktop
+  `$XDG_DATA_HOME/applications/ghpm-<id>.desktop`（可用 `defaults.menu_dir` /
+  `GHPM_MENU_DIR` 覆盖），Windows 在开始菜单 Programs 下创建 `.lnk`。
+  `install.type: appimage`、带 `.desktop` 文件的归档和 Windows GUI 子系统
+  （PE subsystem 2）exe 默认自动创建；`install.menu: auto|always|never`
+  可强制开关，`install.menu_name` 覆盖显示名。升级、回滚同步更新条目，
+  `remove` 删除条目并记录到 state.db（schema 2，旧库自动迁移）。
+- **Windows 构建兼容**：状态数据库文件锁在 Windows 上改用 `LockFileEx`，
+  替换仅 Unix 可用的 `syscall.Flock`。
 - **多产品仓库与带前缀 tag**：像 `bitwarden/clients` 一样在一个仓库里按
   `desktop-v*`、`cli-v*`、`web-v*` 分别发布多个产品的仓库，现在可以用
   `tag_prefix` 配置或 `ghpm add --tag-prefix <prefix>`、`ghpm assets

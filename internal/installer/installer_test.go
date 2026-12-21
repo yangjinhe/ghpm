@@ -108,6 +108,223 @@ func TestInstallLayoutAndUpgrade(t *testing.T) {
 	}
 }
 
+func TestInstallPruneKeepZeroAndDisabled(t *testing.T) {
+	versions := map[string][]byte{
+		"/1": makeArchive(t, "v1"),
+		"/2": makeArchive(t, "v2"),
+		"/3": makeArchive(t, "v3"),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, ok := versions[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	appDir := filepath.Join(root, "data", "apps", "tool")
+	fetcher, _ := download.New("")
+	req := Request{
+		App: config.App{
+			ID: "tool", Repo: "acme/tool",
+			Install: config.Install{Type: "archive", Bin: "tool"},
+		},
+		DataDir: filepath.Join(root, "data"), BinDir: filepath.Join(root, "bin"),
+		CacheDir: filepath.Join(root, "cache"), Verify: "skip", PruneKeep: 0,
+	}
+	install := func(v string) Result {
+		t.Helper()
+		req.Tag, req.Version = "v"+v, v
+		req.AssetName = "tool_" + v + "_linux_amd64.tar.gz"
+		req.AssetURL = srv.URL + "/" + v[:1]
+		res, err := Install(context.Background(), fetcher, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	install("1.0.0")
+	res := install("2.0.0")
+	// prune_keep: 0 keeps only the version being installed.
+	if len(res.Removed) != 1 || res.Removed[0] != "1.0.0" {
+		t.Errorf("removed = %v, want [1.0.0]", res.Removed)
+	}
+	if _, err := os.Stat(filepath.Join(appDir, "1.0.0")); !os.IsNotExist(err) {
+		t.Errorf("old version still present: %v", err)
+	}
+
+	// A negative value opts out of automatic cleanup.
+	req.PruneKeep = -1
+	res = install("3.0.0")
+	if len(res.Removed) != 0 {
+		t.Errorf("disabled prune removed %v", res.Removed)
+	}
+	for _, v := range []string{"2.0.0", "3.0.0"} {
+		if _, err := os.Stat(filepath.Join(appDir, v)); err != nil {
+			t.Errorf("version %s missing: %v", v, err)
+		}
+	}
+}
+
+func TestInstallAppImageCreatesMenuEntry(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux desktop entries are only written on Linux hosts")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fake appimage payload"))
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	menuDir := filepath.Join(root, "applications")
+	fetcher, _ := download.New("")
+	req := Request{
+		App: config.App{
+			ID: "flclash", Repo: "concord-net/FlClash",
+			Install: config.Install{Type: "appimage"},
+		},
+		Tag: "v0.9.7", Version: "0.9.7",
+		AssetName: "FlClash-0.9.7-linux-amd64.AppImage", AssetURL: srv.URL,
+		DataDir: filepath.Join(root, "data"), BinDir: filepath.Join(root, "bin"),
+		MenuDir: menuDir, CacheDir: filepath.Join(root, "cache"), PruneKeep: 3,
+	}
+	res, err := Install(context.Background(), fetcher, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPath := filepath.Join(menuDir, "ghpm-flclash.desktop")
+	if res.MenuPath != wantPath {
+		t.Fatalf("menu path = %q, want %q", res.MenuPath, wantPath)
+	}
+	data, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(data)
+	for _, want := range []string{
+		"Name=FlClash",
+		`Exec="` + res.LinkPath + `"`,
+		"Terminal=false",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("desktop entry missing %q:\n%s", want, content)
+		}
+	}
+
+	// Upgrade keeps the same menu entry and removes it when menu: never is set.
+	req.Tag, req.Version, req.AssetName = "v0.9.8", "0.9.8", "FlClash-0.9.8-linux-amd64.AppImage"
+	req.PreviousMenuPath = res.MenuPath
+	res, err = Install(context.Background(), fetcher, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MenuPath != wantPath {
+		t.Errorf("upgraded menu path = %q, want %q", res.MenuPath, wantPath)
+	}
+	req.App.Install.Menu = "never"
+	req.PreviousMenuPath = res.MenuPath
+	res, err = Install(context.Background(), fetcher, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MenuPath != "" {
+		t.Errorf("disabled menu path = %q", res.MenuPath)
+	}
+	if _, err := os.Stat(wantPath); !os.IsNotExist(err) {
+		t.Errorf("menu entry still present after menu: never: %v", err)
+	}
+}
+
+func TestInstallArchiveAutoMenuUsesDesktopName(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux desktop entries are only written on Linux hosts")
+	}
+	payload := makeZip(t, []zipEntry{
+		{name: "FlClash", mode: 0o755, body: "binary"},
+		{name: "FlClash.desktop", mode: 0o644, body: "[Desktop Entry]\nType=Application\nName=FlClash Pro\nExec=FlClash %u\n"},
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	menuDir := filepath.Join(root, "applications")
+	fetcher, _ := download.New("")
+	req := Request{
+		App: config.App{
+			ID: "flclash", Repo: "concord-net/FlClash",
+			Install: config.Install{Type: "archive", Bin: "FlClash"},
+		},
+		Tag: "v1.0.0", Version: "1.0.0",
+		AssetName: "FlClash-1.0.0-linux-amd64.zip", AssetURL: srv.URL,
+		DataDir: filepath.Join(root, "data"), BinDir: filepath.Join(root, "bin"),
+		MenuDir: menuDir, CacheDir: filepath.Join(root, "cache"), PruneKeep: 3,
+	}
+	res, err := Install(context.Background(), fetcher, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MenuPath == "" {
+		t.Fatal("archive with .desktop file did not get a menu entry")
+	}
+	data, _ := os.ReadFile(res.MenuPath)
+	if !strings.Contains(string(data), "Name=FlClash Pro") {
+		t.Errorf("desktop entry did not use embedded Name:\n%s", data)
+	}
+	if !strings.Contains(string(data), `Exec="`+res.LinkPath+`"`) {
+		t.Errorf("desktop entry Exec should use the bin symlink:\n%s", data)
+	}
+}
+
+func TestInstallManualMenuForBinary(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux desktop entries are only written on Linux hosts")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("binary"))
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	menuDir := filepath.Join(root, "applications")
+	fetcher, _ := download.New("")
+	req := Request{
+		App: config.App{
+			ID: "myapp", Repo: "acme/myapp",
+			Install: config.Install{Type: "binary", Menu: "always", MenuName: "My App"},
+		},
+		Tag: "v1.0.0", Version: "1.0.0",
+		AssetName: "myapp-linux-amd64", AssetURL: srv.URL,
+		DataDir: filepath.Join(root, "data"), BinDir: filepath.Join(root, "bin"),
+		MenuDir: menuDir, CacheDir: filepath.Join(root, "cache"), PruneKeep: 3,
+	}
+	res, err := Install(context.Background(), fetcher, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MenuPath == "" {
+		t.Fatal("install.menu: always did not create an entry")
+	}
+	data, _ := os.ReadFile(res.MenuPath)
+	if !strings.Contains(string(data), "Name=My App") {
+		t.Errorf("menu_name not applied:\n%s", data)
+	}
+	// A plain binary must stay out of the menu in auto mode.
+	req.App.Install.Menu = ""
+	req.App.ID = "cli"
+	req.App.Repo = "acme/cli"
+	req.AssetName = "cli-linux-amd64"
+	res, err = Install(context.Background(), fetcher, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MenuPath != "" {
+		t.Errorf("plain binary should not get a menu entry in auto mode: %q", res.MenuPath)
+	}
+}
+
 func TestInstallRefusesForeignFile(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(makeArchive(t, "v1"))
