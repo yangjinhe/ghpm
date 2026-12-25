@@ -3,6 +3,7 @@
 package menu
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -244,11 +245,20 @@ func runPowerShell(ctx context.Context, script string) error {
 	return fmt.Errorf("cannot run PowerShell: %w", lastErr)
 }
 
-// DesktopInfo scans an extracted tree for a freedesktop .desktop file and
-// returns the Name= field when present. ok reports whether a valid desktop
-// entry exists, which is also used to auto-enable menu entries for GUI
-// archives.
-func DesktopInfo(dir string) (name string, ok bool) {
+// DesktopEntry is the subset of a freedesktop .desktop file ghpm reuses when
+// generating its own launcher from an archive.
+type DesktopEntry struct {
+	Path       string // location inside the extracted tree
+	Name       string
+	Comment    string
+	Icon       string
+	Categories string
+}
+
+// FindDesktopEntry scans an extracted tree for a freedesktop .desktop file and
+// returns its launcher metadata. ok reports whether a valid desktop entry
+// exists, which is also used to auto-enable menu entries for GUI archives.
+func FindDesktopEntry(dir string) (de DesktopEntry, ok bool) {
 	bestDepth := -1
 	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -276,11 +286,69 @@ func DesktopInfo(dir string) (name string, ok bool) {
 			return nil
 		}
 		bestDepth = depth
-		name = desktopNameField(string(data))
+		de = parseDesktopEntry(string(data), p)
 		ok = true
 		return nil
 	})
-	return name, ok
+	return de, ok
+}
+
+// DesktopInfo returns just the display name for callers that do not need the
+// icon and comment metadata.
+func DesktopInfo(dir string) (name string, ok bool) {
+	de, ok := FindDesktopEntry(dir)
+	return de.Name, ok
+}
+
+// parseDesktopEntry reads the unlocalized keys of the [Desktop Entry] group.
+// Localized Name[xx]= variants are ignored because ghpm writes one label.
+func parseDesktopEntry(content, path string) DesktopEntry {
+	de := DesktopEntry{Path: path}
+	inEntry := false
+	for _, raw := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "[Desktop Entry]" {
+			inEntry = true
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			if inEntry {
+				break
+			}
+			continue
+		}
+		if !inEntry {
+			continue
+		}
+		key, val, found := strings.Cut(line, "=")
+		if !found {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if strings.Contains(key, "[") {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		switch key {
+		case "Name":
+			if de.Name == "" {
+				de.Name = oneLine(val)
+			}
+		case "Comment":
+			if de.Comment == "" {
+				de.Comment = oneLine(val)
+			}
+		case "Icon":
+			if de.Icon == "" {
+				de.Icon = oneLine(val)
+			}
+		case "Categories":
+			if de.Categories == "" {
+				de.Categories = oneLine(val)
+			}
+		}
+	}
+	return de
 }
 
 func readSmallFile(path string, limit int64) ([]byte, error) {
@@ -301,25 +369,414 @@ func hasDesktopHeader(content string) bool {
 	return false
 }
 
-func desktopNameField(content string) string {
-	inEntry := false
-	for _, raw := range strings.Split(content, "\n") {
-		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
-		if line == "[Desktop Entry]" {
-			inEntry = true
-			continue
+const maxIconBytes = 4 << 20
+
+// IconDir returns the per-user directory where ghpm stores launcher icons.
+// Keeping them outside version directories makes icons survive upgrades,
+// rollbacks and pruning.
+func IconDir(dataDir string) string { return filepath.Join(dataDir, "icons") }
+
+// ResolveIcon locates the icon referenced by a bundled desktop entry inside
+// root. When Icon= is a theme name whose file ships next to the desktop entry
+// (e.g. notepadx.desktop with Icon=notepadx and notepadx.png), the matching
+// image is found by stem. hints are extra stems such as app id and binary
+// name. Paths outside root are never returned.
+func ResolveIcon(root string, de DesktopEntry, hints ...string) string {
+	if strings.TrimSpace(root) == "" {
+		return ""
+	}
+	root = filepath.Clean(root)
+	desktopDir := ""
+	if de.Path != "" {
+		desktopDir = filepath.Dir(de.Path)
+	}
+	icon := strings.TrimSpace(de.Icon)
+	// Absolute and relative path references are only trusted when they stay
+	// inside the extracted tree; never copy an arbitrary host file.
+	if icon != "" && (filepath.IsAbs(icon) || strings.ContainsAny(icon, "/\\")) {
+		var candidates []string
+		if filepath.IsAbs(icon) {
+			candidates = []string{icon}
+		} else {
+			candidates = []string{filepath.Join(desktopDir, icon), filepath.Join(root, icon)}
 		}
-		if strings.HasPrefix(line, "[") && line != "[Desktop Entry]" {
-			if inEntry {
-				break
+		for _, p := range candidates {
+			if validIconFile(root, p) {
+				return filepath.Clean(p)
 			}
-			continue
-		}
-		if inEntry && strings.HasPrefix(line, "Name=") {
-			return oneLine(strings.TrimSpace(strings.TrimPrefix(line, "Name=")))
 		}
 	}
+	explicit := ""
+	if icon != "" && !strings.ContainsAny(icon, "/\\") {
+		explicit = icon
+	}
+	allHints := append([]string{de.Name}, hints...)
+
+	type iconMatch struct {
+		path    string
+		rank    int
+		extRank int
+		depth   int
+		order   int
+		sameDir bool
+	}
+	better := func(a, b iconMatch) bool {
+		if a.rank != b.rank {
+			return a.rank < b.rank
+		}
+		if a.sameDir != b.sameDir {
+			return a.sameDir
+		}
+		if a.extRank != b.extRank {
+			return a.extRank < b.extRank
+		}
+		if a.depth != b.depth {
+			return a.depth < b.depth
+		}
+		return a.order < b.order
+	}
+	best := iconMatch{}
+	found := false
+	order := 0
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		order++
+		base := filepath.Base(p)
+		resolved := p
+		if d.Type()&os.ModeSymlink != 0 {
+			rp, resolveErr := filepath.EvalSymlinks(p)
+			if resolveErr != nil {
+				return nil
+			}
+			resolved = rp
+		}
+		if !validIconFile(root, resolved) {
+			return nil
+		}
+		isDirIcon := strings.EqualFold(base, ".DirIcon")
+		ext := iconFileExt(resolved)
+		if ext == "" {
+			if !isDirIcon {
+				return nil
+			}
+			// Extracted app directories ship .DirIcon without an extension.
+			ext = sniffIconFileExt(resolved)
+			if ext == "" {
+				return nil
+			}
+		}
+		rank := -1
+		switch {
+		case explicit != "" && (strings.EqualFold(base, explicit) || normIconStem(base) == normIconStem(explicit)):
+			rank = 0
+		default:
+			for _, h := range allHints {
+				if norm := normIconStem(h); norm != "" && normIconStem(base) == norm {
+					rank = 1
+					break
+				}
+			}
+			if rank < 0 && isDirIcon {
+				rank = 2
+			}
+		}
+		if rank < 0 {
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			return nil
+		}
+		m := iconMatch{
+			path:    resolved,
+			rank:    rank,
+			extRank: iconExtRank(ext),
+			depth:   strings.Count(rel, string(filepath.Separator)),
+			order:   order,
+			sameDir: desktopDir != "" && filepath.Dir(p) == desktopDir,
+		}
+		if !found || better(m, best) {
+			best = m
+			found = true
+		}
+		return nil
+	})
+	if !found {
+		return ""
+	}
+	return best.path
+}
+
+// validIconFile accepts small regular images that resolve inside root.
+func validIconFile(root, p string) bool {
+	info, err := os.Stat(p)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxIconBytes {
+		return false
+	}
+	return pathWithin(root, p)
+}
+
+func pathWithin(root, p string) bool {
+	rootReal, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	pReal, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(rootReal, pReal)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// InstallIcon copies source into iconDir as ghpm-<id><ext> so the launcher
+// icon has a stable absolute path that survives version pruning. An older
+// icon in another format for the same app is removed.
+func InstallIcon(iconDir, appID, source string) (string, error) {
+	if strings.TrimSpace(source) == "" {
+		return "", errors.New("empty icon source")
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", filepath.Base(source))
+	}
+	if info.Size() <= 0 || info.Size() > maxIconBytes {
+		return "", fmt.Errorf("%s is too large for an icon", filepath.Base(source))
+	}
+	f, err := os.Open(source)
+	if err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxIconBytes+1))
+	_ = f.Close()
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxIconBytes {
+		return "", fmt.Errorf("%s is too large for an icon", filepath.Base(source))
+	}
+	return installIconData(iconDir, appID, data, iconFileExt(source))
+}
+
+// InstallIconData writes raw icon bytes (for example an icon extracted from
+// an AppImage) to the app's stable icon path.
+func InstallIconData(iconDir, appID string, data []byte, ext string) (string, error) {
+	if len(data) == 0 || len(data) > maxIconBytes {
+		return "", errors.New("icon data is empty or too large")
+	}
+	return installIconData(iconDir, appID, data, normalizeIconExt(ext))
+}
+
+func installIconData(iconDir, appID string, data []byte, ext string) (string, error) {
+	if len(data) == 0 || len(data) > maxIconBytes {
+		return "", errors.New("icon data is empty or too large")
+	}
+	ext = normalizeIconExt(ext)
+	if ext == "" {
+		ext = sniffIconExt(data)
+	}
+	if ext == "" {
+		return "", errors.New("unsupported icon format")
+	}
+	absDir, err := filepath.Abs(iconDir)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(absDir, 0o755); err != nil {
+		return "", err
+	}
+	id := sanitizeFileToken(appID)
+	if id == "" {
+		id = "app"
+	}
+	dest := filepath.Join(absDir, "ghpm-"+id+ext)
+	if err := writeFileAtomic(dest, data, 0o644); err != nil {
+		return "", err
+	}
+	removeOtherIcons(absDir, "ghpm-"+id, dest)
+	return dest, nil
+}
+
+// normalizeIconExt accepts "png" or ".png" and rejects unsupported formats.
+func normalizeIconExt(ext string) string {
+	ext = strings.ToLower(strings.TrimSpace(ext))
+	if ext == "" {
+		return ""
+	}
+	if !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	if iconExtRank(ext) >= 99 {
+		return ""
+	}
+	return ext
+}
+
+// ExistingIcon returns the icon previously installed for an app, if any.
+func ExistingIcon(iconDir, appID string) string {
+	absDir, err := filepath.Abs(iconDir)
+	if err != nil {
+		return ""
+	}
+	id := sanitizeFileToken(appID)
+	if id == "" {
+		id = "app"
+	}
+	prefix := "ghpm-" + id
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		return ""
+	}
+	best := ""
+	bestRank := 99
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		rank := iconExtRank(strings.TrimPrefix(e.Name(), prefix))
+		if rank >= 99 {
+			continue
+		}
+		p := filepath.Join(absDir, e.Name())
+		if info, err := os.Stat(p); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if best == "" || rank < bestRank {
+			best, bestRank = p, rank
+		}
+	}
+	return best
+}
+
+// RemoveIcons deletes every ghpm-installed icon for an app.
+func RemoveIcons(iconDir, appID string) error {
+	absDir, err := filepath.Abs(iconDir)
+	if err != nil {
+		return err
+	}
+	id := sanitizeFileToken(appID)
+	if id == "" {
+		id = "app"
+	}
+	prefix := "ghpm-" + id
+	entries, err := os.ReadDir(absDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		if iconExtRank(strings.TrimPrefix(e.Name(), prefix)) >= 99 {
+			continue
+		}
+		if rmErr := os.Remove(filepath.Join(absDir, e.Name())); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && firstErr == nil {
+			firstErr = rmErr
+		}
+	}
+	return firstErr
+}
+
+// removeOtherIcons is best-effort cleanup of a stale format after a successful
+// icon copy; the new icon is already written, so failures are not fatal.
+func removeOtherIcons(dir, prefix, keep string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		if iconExtRank(strings.TrimPrefix(e.Name(), prefix)) >= 99 {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if p != keep {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+func iconFileExt(name string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	if iconExtRank(ext) < 99 {
+		return ext
+	}
 	return ""
+}
+
+// iconExtRank orders preferred formats; values >= 99 are unsupported.
+func iconExtRank(ext string) int {
+	switch strings.ToLower(ext) {
+	case ".png":
+		return 0
+	case ".svg":
+		return 1
+	case ".svgz":
+		return 2
+	case ".ico":
+		return 3
+	case ".xpm":
+		return 4
+	}
+	return 99
+}
+
+func sniffIconFileExt(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	buf := make([]byte, 1024)
+	n, _ := io.ReadFull(f, buf)
+	return sniffIconExt(buf[:n])
+}
+
+func sniffIconExt(data []byte) string {
+	if bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return ".png"
+	}
+	if len(data) >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 && data[3] == 0 {
+		return ".ico"
+	}
+	text := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(string(data), "\xef\xbb\xbf")))
+	if strings.HasPrefix(text, "<svg") || (strings.HasPrefix(text, "<?xml") && strings.Contains(text, "<svg")) {
+		return ".svg"
+	}
+	if strings.HasPrefix(text, "/* xpm */") {
+		return ".xpm"
+	}
+	return ""
+}
+
+// normIconStem reduces an icon reference or filename to lowercase letters and
+// digits so NotepadX, notepadx.png and notepad-x.svg compare equal.
+func normIconStem(s string) string {
+	s = filepath.Base(oneLine(s))
+	if ext := filepath.Ext(s); ext != "" && iconExtRank(strings.ToLower(ext)) < 99 {
+		s = strings.TrimSuffix(s, ext)
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
 }
 
 // IsWindowsGUIExecutable reports whether path is a PE executable built for

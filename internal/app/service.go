@@ -1021,7 +1021,7 @@ func (s *Service) Rollback(id, toVersion string) (InstallResult, error) {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("could not clear macOS quarantine attribute: %v", err))
 	}
 	if rec.MenuPath != "" {
-		if newPath, warnings, err := refreshMenuEntry(app, rec, versionDir, binAbs); err != nil {
+		if newPath, warnings, err := refreshMenuEntry(app, rec, versionDir, binAbs, s.DataDir); err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("could not update menu entry: %v", err))
 		} else {
 			res.Warnings = append(res.Warnings, warnings...)
@@ -1047,7 +1047,7 @@ func (s *Service) Rollback(id, toVersion string) (InstallResult, error) {
 // switched to by rollback. Linux launchers use the stable symlink, but
 // Windows shortcuts target the versioned exe and need their target and working
 // directory updated.
-func refreshMenuEntry(app *config.App, rec *state.AppState, versionDir, binAbs string) (string, []string, error) {
+func refreshMenuEntry(app *config.App, rec *state.AppState, versionDir, binAbs, dataDir string) (string, []string, error) {
 	osName := ""
 	switch strings.ToLower(filepath.Ext(rec.MenuPath)) {
 	case ".desktop":
@@ -1057,9 +1057,47 @@ func refreshMenuEntry(app *config.App, rec *state.AppState, versionDir, binAbs s
 	default:
 		return rec.MenuPath, nil, nil
 	}
+	var warnings []string
+	var desktopEntry menu.DesktopEntry
+	hasDesktop := false
+	var hints []string
+	var appImage menu.AppImageInfo
+	hasAppImage := false
+	if osName == "linux" {
+		hints = []string{app.ID, filepath.Base(binAbs), filepath.Base(rec.LinkPath)}
+		if repo := app.Repo; repo != "" {
+			if i := strings.LastIndex(repo, "/"); i >= 0 && i+1 < len(repo) {
+				hints = append(hints, repo[i+1:])
+			}
+		}
+		if strings.EqualFold(filepath.Ext(binAbs), ".appimage") {
+			appImage, hasAppImage = menu.ReadAppImage(binAbs, hints...)
+			if hasAppImage {
+				desktopEntry = appImage.Desktop
+				hasDesktop = desktopEntry.Name != "" || desktopEntry.Comment != "" ||
+					desktopEntry.Categories != "" || desktopEntry.Icon != ""
+			}
+		} else {
+			desktopEntry, hasDesktop = menu.FindDesktopEntry(versionDir)
+		}
+	}
 	name := menu.DisplayName(app.Repo, app.ID, app.Install.MenuName)
+	if app.Install.MenuName == "" && hasDesktop && desktopEntry.Name != "" {
+		name = desktopEntry.Name
+	}
+	comment := app.Description
+	if comment == "" && hasDesktop {
+		comment = desktopEntry.Comment
+	}
+	categories := "Utility;"
+	if hasDesktop && desktopEntry.Categories != "" {
+		categories = desktopEntry.Categories
+		if !strings.HasSuffix(categories, ";") {
+			categories += ";"
+		}
+	}
 	entry := menu.Entry{
-		ID: app.ID, Name: name, Comment: app.Description, Categories: "Utility;",
+		ID: app.ID, Name: name, Comment: comment, Categories: categories,
 	}
 	if osName == "windows" {
 		entry.Exec = binAbs
@@ -1067,17 +1105,35 @@ func refreshMenuEntry(app *config.App, rec *state.AppState, versionDir, binAbs s
 		entry.Icon = binAbs
 	} else {
 		entry.Exec = rec.LinkPath
-		if app.Install.MenuName == "" {
-			if desktopName, ok := menu.DesktopInfo(versionDir); ok && desktopName != "" {
-				entry.Name = desktopName
+		iconDir := menu.IconDir(dataDir)
+		if hasAppImage && len(appImage.Icon) > 0 {
+			iconPath, err := menu.InstallIconData(iconDir, app.ID, appImage.Icon, appImage.IconExt)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("could not install menu icon: %v", err))
+			} else {
+				entry.Icon = iconPath
 			}
+		}
+		if entry.Icon == "" {
+			if src := menu.ResolveIcon(versionDir, desktopEntry, hints...); src != "" {
+				iconPath, err := menu.InstallIcon(iconDir, app.ID, src)
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("could not install menu icon: %v", err))
+				} else {
+					entry.Icon = iconPath
+				}
+			}
+		}
+		if entry.Icon == "" {
+			entry.Icon = menu.ExistingIcon(iconDir, app.ID)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	path, warnings, err := menu.Create(ctx, menu.Options{
+	path, menuWarnings, err := menu.Create(ctx, menu.Options{
 		OS: osName, Dir: filepath.Dir(rec.MenuPath), OldPath: rec.MenuPath,
 	}, entry)
+	warnings = append(warnings, menuWarnings...)
 	if err != nil {
 		return "", warnings, err
 	}
@@ -1131,6 +1187,9 @@ func (s *Service) Remove(id string, purge bool) ([]string, error) {
 			return removed, fmt.Errorf("remove menu entry: %w", err)
 		}
 		removed = append(removed, rec.MenuPath)
+	}
+	if err := menu.RemoveIcons(menu.IconDir(s.DataDir), id); err != nil {
+		return removed, fmt.Errorf("remove menu icon: %w", err)
 	}
 	appDir := filepath.Join(s.DataDir, "apps", id)
 	if rec != nil && rec.LinkPath != "" {

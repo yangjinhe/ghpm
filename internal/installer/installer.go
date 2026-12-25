@@ -346,8 +346,31 @@ func installMenu(ctx context.Context, req Request, typeName, versionDir, binAbs,
 	}
 	var warnings []string
 	mode := strings.ToLower(strings.TrimSpace(req.App.Install.Menu))
+	hints := []string{req.App.ID, filepath.Base(binAbs), filepath.Base(linkPath)}
+	if repo := req.App.Repo; repo != "" {
+		if i := strings.LastIndex(repo, "/"); i >= 0 && i+1 < len(repo) {
+			hints = append(hints, repo[i+1:])
+		}
+	}
+	var desktopEntry menu.DesktopEntry
+	hasDesktop := false
+	var appImage menu.AppImageInfo
+	hasAppImage := false
+	if osName == "linux" {
+		if typeName == "appimage" {
+			// AppImages carry their desktop entry and icon inside the squashfs
+			// payload, not as loose files in the version directory.
+			appImage, hasAppImage = menu.ReadAppImage(binAbs, hints...)
+			if hasAppImage {
+				desktopEntry = appImage.Desktop
+				hasDesktop = desktopEntry.Name != "" || desktopEntry.Comment != "" ||
+					desktopEntry.Categories != "" || desktopEntry.Icon != ""
+			}
+		} else {
+			desktopEntry, hasDesktop = menu.FindDesktopEntry(versionDir)
+		}
+	}
 	wanted := false
-	desktopName := ""
 	switch mode {
 	case "always":
 		wanted = true
@@ -362,9 +385,8 @@ func installMenu(ctx context.Context, req Request, typeName, versionDir, binAbs,
 			case "archive":
 				// Archives for GUI apps usually ship a .desktop file; its
 				// Name field is also a better label than the repository name.
-				if name, ok := menu.DesktopInfo(versionDir); ok {
+				if hasDesktop {
 					wanted = true
-					desktopName = name
 				}
 			}
 		case "windows":
@@ -373,10 +395,16 @@ func installMenu(ctx context.Context, req Request, typeName, versionDir, binAbs,
 			}
 		}
 	}
+	iconDir := menu.IconDir(req.DataDir)
 	if !wanted {
 		if req.PreviousMenuPath != "" {
 			if err := menu.Remove(req.PreviousMenuPath); err != nil {
 				warnings = append(warnings, fmt.Sprintf("could not remove old menu entry %s: %v", req.PreviousMenuPath, err))
+			}
+		}
+		if osName == "linux" {
+			if err := menu.RemoveIcons(iconDir, req.App.ID); err != nil {
+				warnings = append(warnings, fmt.Sprintf("could not remove old menu icon: %v", err))
 			}
 		}
 		return "", warnings
@@ -385,14 +413,25 @@ func installMenu(ctx context.Context, req Request, typeName, versionDir, binAbs,
 		return req.PreviousMenuPath, append(warnings, "menu entry skipped: defaults.menu_dir is empty")
 	}
 	name := menu.DisplayName(req.App.Repo, req.App.ID, req.App.Install.MenuName)
-	if req.App.Install.MenuName == "" && desktopName != "" {
-		name = desktopName
+	if req.App.Install.MenuName == "" && hasDesktop && desktopEntry.Name != "" {
+		name = desktopEntry.Name
+	}
+	comment := req.App.Description
+	if comment == "" && hasDesktop {
+		comment = desktopEntry.Comment
+	}
+	categories := "Utility;"
+	if hasDesktop && desktopEntry.Categories != "" {
+		categories = desktopEntry.Categories
+		if !strings.HasSuffix(categories, ";") {
+			categories += ";"
+		}
 	}
 	entry := menu.Entry{
 		ID:         req.App.ID,
 		Name:       name,
-		Comment:    req.App.Description,
-		Categories: "Utility;",
+		Comment:    comment,
+		Categories: categories,
 	}
 	if osName == "windows" {
 		// Portable Windows apps keep DLLs/resources next to the exe, so the
@@ -403,6 +442,29 @@ func installMenu(ctx context.Context, req Request, typeName, versionDir, binAbs,
 	} else {
 		// The stable bin-dir symlink survives upgrades and rollbacks.
 		entry.Exec = linkPath
+		if hasAppImage && len(appImage.Icon) > 0 {
+			iconPath, err := menu.InstallIconData(iconDir, req.App.ID, appImage.Icon, appImage.IconExt)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("could not install menu icon: %v", err))
+			} else {
+				entry.Icon = iconPath
+			}
+		}
+		if entry.Icon == "" {
+			if src := menu.ResolveIcon(versionDir, desktopEntry, hints...); src != "" {
+				iconPath, err := menu.InstallIcon(iconDir, req.App.ID, src)
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("could not install menu icon: %v", err))
+				} else {
+					entry.Icon = iconPath
+				}
+			}
+		}
+		if entry.Icon == "" {
+			// Keep the icon from a previous version when the new release
+			// omits its icon file, so upgrades do not blank the menu entry.
+			entry.Icon = menu.ExistingIcon(iconDir, req.App.ID)
+		}
 	}
 	path, menuWarnings, err := menu.Create(ctx, menu.Options{
 		OS: osName, Dir: req.MenuDir, OldPath: req.PreviousMenuPath,

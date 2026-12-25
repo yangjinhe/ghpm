@@ -244,7 +244,8 @@ func TestInstallArchiveAutoMenuUsesDesktopName(t *testing.T) {
 	}
 	payload := makeZip(t, []zipEntry{
 		{name: "FlClash", mode: 0o755, body: "binary"},
-		{name: "FlClash.desktop", mode: 0o644, body: "[Desktop Entry]\nType=Application\nName=FlClash Pro\nExec=FlClash %u\n"},
+		{name: "FlClash.desktop", mode: 0o644, body: "[Desktop Entry]\nType=Application\nName=FlClash Pro\nComment=Proxy client\nExec=FlClash %u\nIcon=FlClash\nCategories=Network;\n"},
+		{name: "FlClash.png", mode: 0o644, body: "\x89PNG\r\n\x1a\nicon"},
 	})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(payload)
@@ -271,11 +272,34 @@ func TestInstallArchiveAutoMenuUsesDesktopName(t *testing.T) {
 		t.Fatal("archive with .desktop file did not get a menu entry")
 	}
 	data, _ := os.ReadFile(res.MenuPath)
-	if !strings.Contains(string(data), "Name=FlClash Pro") {
-		t.Errorf("desktop entry did not use embedded Name:\n%s", data)
+	iconPath := filepath.Join(root, "data", "icons", "ghpm-flclash.png")
+	for _, want := range []string{
+		"Name=FlClash Pro",
+		"Comment=Proxy client",
+		"Categories=Network;",
+		"Icon=" + iconPath,
+		`Exec="` + res.LinkPath + `"`,
+	} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("desktop entry missing %q:\n%s", want, data)
+		}
 	}
-	if !strings.Contains(string(data), `Exec="`+res.LinkPath+`"`) {
-		t.Errorf("desktop entry Exec should use the bin symlink:\n%s", data)
+	if got, err := os.ReadFile(iconPath); err != nil || string(got) != "\x89PNG\r\n\x1a\nicon" {
+		t.Errorf("copied icon = %q, %v", got, err)
+	}
+
+	// Disabling the menu entry removes both the .desktop file and its icon.
+	req.App.Install.Menu = "never"
+	req.PreviousMenuPath = res.MenuPath
+	res, err = Install(context.Background(), fetcher, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MenuPath != "" {
+		t.Errorf("disabled menu path = %q", res.MenuPath)
+	}
+	if _, err := os.Stat(iconPath); !os.IsNotExist(err) {
+		t.Errorf("menu icon still present after menu: never: %v", err)
 	}
 }
 

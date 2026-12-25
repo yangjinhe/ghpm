@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.6.1 (2026-12-25)
+
+### 修复
+
+- **Linux 应用菜单图标**：此前生成的 `.desktop` 没有 `Icon=`，桌面环境只能
+  显示默认图标。现在会解析归档内 `.desktop` 的 `Name`/`Comment`/`Categories`/
+  `Icon`，把相邻或按名称匹配的图标复制到 `<data_dir>/icons/ghpm-<id>.<ext>`
+  并写入绝对图标路径；AppImage 通过纯 Go 读取内嵌 squashfs 里的 `.desktop`
+  与图标（不执行 AppImage）。升级、回滚会保留/更新图标，`install.menu: never`
+  与 `remove` 会删除图标。已验证 `yangjinhe/notepadx` 归档和 FlClash AppImage。
+
 ## v0.6.0 (2026-12-21)
 
 ### 变更

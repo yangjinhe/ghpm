@@ -159,7 +159,11 @@ tar -xzf "ghpm_<version>_darwin_arm64.tar.gz" && "./ghpm_<version>_darwin_arm64/
   `~/.local/share/applications`）写入 freedesktop 桌面项，`Exec` 指向
   `~/.local/bin` 里的稳定软链，升级/回滚无需改动。`appimage` 默认创建；
   `archive` 内带 `[Desktop Entry]` 的 `.desktop` 文件时也会创建并沿用其
-  `Name=`。
+  `Name=` / `Comment=` / `Categories=`。图标会从归档内 `.desktop` 的
+  `Icon=` 指向的文件（如 `notepadx.desktop` + `notepadx.png`）或 AppImage
+  内嵌的 `.desktop`/图标中提取（纯 Go 读取 squashfs，不执行 AppImage），
+  复制到 `<data_dir>/icons/ghpm-<id>.<ext>` 并把绝对路径写入 `Icon=`；
+  升级/回滚会保留或更新图标，`install.menu: never` 与 `remove` 会清理图标。
 - **Windows**：在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs` 创建
   `<名称>.lnk`。自动识别 PE 的 GUI 子系统（`archive`/`binary` 里的
   `*.exe`），CLI 程序不会生成菜单项；快捷方式目标指向当前版本的 exe，
@@ -295,12 +299,12 @@ make gui        # 需要 Go 1.27.3+，go.mod 会自动选择工具链
 回滚、详情、卸载（可选删除配置）、实时进度面板、原生菜单、桌面通知和
 单实例。Linux 上使用 OpenGL/CPU 绘制，不依赖 WebKitGTK。
 
-GUI 使用独立的 release 通道：tag 形如 `v0.6.0-gui`，发布时标记
+GUI 使用独立的 release 通道：tag 形如 `v0.6.1-gui`，发布时标记
 `make_latest=false`，所以不会占用 CLI 的 `latest`，也不会和 CLI 资产混在
 同一个 release 里。安装：
 
 ```bash
-ghpm add yangjinhe/ghpm --channel tag:v0.6.0-gui --id ghpm-gui --install
+ghpm add yangjinhe/ghpm --channel tag:v0.6.1-gui --id ghpm-gui --install
 ```
 
 macOS 发布 universal dmg（安装为 `/Applications/ghpm-gui.app`），Linux 发布
