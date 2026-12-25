@@ -256,7 +256,8 @@ func TestCLIPrune(t *testing.T) {
 	if out, err := runCLI(t, "-c", cfg, "update", "--yes"); err != nil {
 		t.Fatalf("update: %v %s", err, out)
 	}
-	appDir := filepath.Join(os.Getenv("HOME"), ".local", "share", "ghpm", "apps", "tool")
+	// Resolve the data directory per platform (on macOS it is not ~/.local/share).
+	appDir := filepath.Join(config.DefaultPaths().DataDir, "apps", "tool")
 	if _, err := os.Stat(filepath.Join(appDir, "1.0.0")); err != nil {
 		t.Fatalf("prune_keep=2 should keep the previous version: %v", err)
 	}
